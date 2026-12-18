@@ -1,13 +1,19 @@
 # Etcd-walker — Roadmap
 
-Prioritized backlog, last revised 2026-12-11. Bug ids (`B-*`) and limitation
+Prioritized backlog, last revised 2026-12-19. Bug ids (`B-*`) and limitation
 ids (`L-*`) refer to [DESIGN.md §12](DESIGN.md); feature ids (`F-*`, `N-*`)
 are referenced back from there and from §13. Nothing here is scheduled — it
 is an ordered menu.
 
-The current version is **0.15.1**. It fixes key selection, undo snapshots,
-concurrent writes during renames and deletes, and JSON import and export.
-In 0.15.0, `make test-integration` became hermetic
+The current version is **0.16.0**: a deep review and two more VPS rounds
+(B-35..B-41, DESIGN §12). TLS never falls back to cleartext, a broken config
+file stops startup instead of being ignored, protected prefixes cover
+operations on their parent directories, and TTL, create, copy, rename and
+*recreate* no longer overwrite a concurrent write. Directory details are one
+bounded request, key create/rename/copy take a request fewer each, and v2
+bulk writes run 8 at a time (DESIGN §5.7). Before it, 0.15.1 fixed key
+selection, undo snapshots, concurrent writes during renames and deletes, and
+JSON import and export. In 0.15.0, `make test-integration` became hermetic
 (it brings up its own etcd clusters with docker compose, including one with
 lowered request limits, when no endpoint is given), and the docs were
 re-checked against the code (DESIGN §10a). Before it, 0.11.3 made `make all`
@@ -25,7 +31,7 @@ documentation-accuracy pass over the 0.10.0 feature round. 0.10.0 added time-tra
 snapshots for recursive deletes (N-25) and the two-pane layout (F-20),
 described in [DESIGN.md §14](DESIGN.md). 0.9.0 carried the safety work
 (F-4, F-5, N-6, N-11, N-14, N-21) and every fix from the B-1..B-18 rounds.
-The last tag is 0.11.0 (2026-11-27), so 0.11.1–0.11.3 and 0.15.0–0.15.1 are unreleased so far.
+The last tag is 0.11.0 (2026-11-27), so 0.11.1–0.11.3 and 0.15.0–0.16.0 are unreleased so far.
 
 **2026-11-26** shipped F-3 (single-sourced version + `-version`), F-1 (live
 refresh) and N-1 (conflict-safe saves), described in DESIGN §9.3 and §15,
@@ -38,6 +44,10 @@ shows when the cluster stops answering, and watches restart on recovery.
 **2026-12-08** the request-economy round against a remote cluster (140 ms RTT)
 and its review found B-27..B-34 (DESIGN §12), all fixed, with before/after
 request counts in DESIGN §5.7. B-31 delivers most of N-5.
+
+**2026-12-19** a deep review and two VPS rounds (request counts, a 100 ms
+link, corner cases) found B-35..B-41 (DESIGN §12), all fixed, with
+before/after tables in DESIGN §5.7.
 
 ## 0. Open findings — all cleared
 
@@ -131,7 +141,7 @@ on 2026-11-26 (above).
 
 | Id | Feature | Sketch |
 |----|---------|--------|
-| ~~N-1~~ | **CAS-safe writes** — shipped for the editor and restore (DESIGN §15.2); `setTTL`/copies remain last-write-wins (L-9) | `Set` is a blind `Put` and the editor saves over whatever is on the server now. `Node.ModRev` is already captured, so wrap saves in `Txn().If(Compare(ModRevision(k), "=", rev))` (v2: `PrevIndex`) and offer reload/overwrite/diff — the F-7 diff renderer is right there — when it fails. The biggest correctness gap left for multi-user clusters. |
+| ~~N-1~~ | **CAS-safe writes** — shipped for the editor and restore (DESIGN §15.2), extended in 0.16.0 to the TTL dialog and create-only create/copy/rename (B-37, B-40); multi-request directory copies remain last-write-wins per key (L-9) | `Set` is a blind `Put` and the editor saves over whatever is on the server now. `Node.ModRev` is already captured, so wrap saves in `Txn().If(Compare(ModRevision(k), "=", rev))` (v2: `PrevIndex`) and offer reload/overwrite/diff — the F-7 diff renderer is right there — when it fails. The biggest correctness gap left for multi-user clusters. |
 | N-2 | **User-level config discovery** | `config.DefaultPath` is only `/etc/etcd-walker/config.json`, so a non-root user needs `-config` every run. Search `$ETCD_WALKER_CONFIG` → `$XDG_CONFIG_HOME/etcd-walker/config.json` → `~/.config/…` → `/etc/…`. Pairs with F-11. |
 | N-3 | **Credential hygiene** | `-password` is world-readable in `ps`. Add `-password-file`, an env var, and an interactive prompt when a username is set but no password is. |
 | N-4 | **Connection state + reconnect** — *partly delivered by F-1: live mode shows health and restarts watches on recovery; the startup-dial and non-live parts remain* | The model dials inside `NewController` before any UI exists (unreachable host = blank terminal for the timeout), and there is no reconnect: if etcd goes away every op errors while the header still reads healthy. (Was the prerequisite for F-1, which shipped with its own health check.) |

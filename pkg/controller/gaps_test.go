@@ -532,3 +532,70 @@ func TestEditorTitleSurvivesLongKey(t *testing.T) {
 		t.Errorf("title = %q", title)
 	}
 }
+
+// VPS round finding: the TTL write is conditional on the revision of the value
+// it carries, and passes the lease it read so the model need not re-read it.
+func TestSetTTLIsConditionalOnTheReadRevision(t *testing.T) {
+	f := ttlFake()
+	f.gets["/k"] = &model.Node{Name: "/k", Value: "live-value", ModRev: 17, LeaseID: 9, TTL: 30}
+	c := newTestController(f)
+	c.updateList()
+	c.selectRow("k", c.ordered)
+	c.setTTL()
+	form := formOnScreen(t, c)
+	form.GetFormItem(0).(*tview.InputField).SetText("90")
+	pressButton(t, form, "Save")
+	if len(f.setTTLRevs) != 1 || f.setTTLRevs[0] != [2]int64{9, 17} {
+		t.Errorf("SetTTLAt(lease, rev) = %v, want [{9 17}]", f.setTTLRevs)
+	}
+}
+
+// The protected-prefix confirmation sits between the read and the write; a
+// write landing there comes back as a conflict, which is reported — not
+// papered over by writing the stale value.
+func TestSetTTLConflictAfterProtectedConfirmIsReported(t *testing.T) {
+	f := &fakeModel{
+		nodes: map[string][]*model.Node{"/": {{Name: "/prod", IsDir: true}}, "/prod/": {{Name: "/prod/k"}}},
+		gets:  map[string]*model.Node{"/prod/k": {Name: "/prod/k", Value: "v1", ModRev: 5}},
+	}
+	c := newTestController(f)
+	c.policy = Policy{ProtectedPrefixes: []string{"/prod"}}
+	c.currentDir = "/prod/"
+	c.updateList()
+	c.selectRow("k", c.ordered)
+	c.setTTL()
+	form := formOnScreen(t, c)
+	form.GetFormItem(0).(*tview.InputField).SetText("60")
+	pressButton(t, form, "Save")
+
+	inp := frontPage(c).(*tview.InputField) // the protected-prefix prompt
+	// Someone writes the key while the user is typing the confirmation.
+	f.setTTLErr = &model.ConflictError{Key: "/prod/k", Expected: 5, Actual: 8}
+	inp.SetText("prod")
+	pressEnter(inp)
+
+	if len(f.setTTLRevs) != 1 || f.setTTLRevs[0][1] != 5 {
+		t.Fatalf("write not conditional on rev 5: %v", f.setTTLRevs)
+	}
+	if _, ok := frontPage(c).(*tview.Modal); !ok || !c.view.Pages.HasPage("modal") {
+		t.Fatalf("conflict was not reported (front page %T)", frontPage(c))
+	}
+}
+
+// After a TTL conflict the cursor stays on the key, so retrying is one Ctrl+T
+// away (the e2e retry found it had jumped to "[..]").
+func TestSetTTLConflictKeepsCursorOnKey(t *testing.T) {
+	f := ttlFake()
+	f.gets["/k"] = &model.Node{Name: "/k", Value: "v", ModRev: 5}
+	f.setTTLErr = &model.ConflictError{Key: "/k", Expected: 5, Actual: 6}
+	c := newTestController(f)
+	c.updateList()
+	c.selectRow("k", c.ordered)
+	c.setTTL()
+	form := formOnScreen(t, c)
+	form.GetFormItem(0).(*tview.InputField).SetText("60")
+	pressButton(t, form, "Save")
+	if mk := currentMapKeyOf(c.view.List); mk != "k|file" {
+		t.Errorf("cursor on %q after the conflict, want k|file", mk)
+	}
+}

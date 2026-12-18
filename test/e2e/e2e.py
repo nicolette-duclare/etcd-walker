@@ -1367,6 +1367,240 @@ def sc_special_chars(proto):
         t.stop()
 
 
+# ---------- review round (2026-12): fixes verified end to end ---------------
+
+def sc_tls_no_plaintext_fallback():
+    """-tls with the default protocol (auto) against a port that speaks only
+    plain HTTP — here the v2 cluster. The v3 TLS handshake fails; the session
+    used to fall back to v2 in cleartext, connect, and send the credentials
+    unencrypted. It must refuse instead."""
+    wipe()
+    v2put("/plain-only", "x")
+    t = TUI(f"-host 127.0.0.1 -port {V2} -tls -tls-skip-verify -username root -password pw -timeout 2")
+    try:
+        t.wait("error", timeout=15)
+        s = t.screen()
+        assert "protocol: v2" not in s, "TLS session downgraded to plaintext v2:\n" + s
+        assert "no TLS" in s or "TLS" in s, "refusal does not mention TLS:\n" + s
+        assert "plain-only" not in s, "plaintext listing shown under -tls:\n" + s
+    finally:
+        t.stop()
+    # Explicit v2 + TLS is refused outright.
+    t = TUI(f"-host 127.0.0.1 -port {V2} -protocol v2 -tls -timeout 2")
+    try:
+        t.wait("TLS is v3 only", timeout=10)
+    finally:
+        t.stop()
+    # Control: the same port without -tls still connects in cleartext v2.
+    t = TUI(f"-host 127.0.0.1 -port {V2} -protocol v2 -timeout 2")
+    try:
+        t.wait("protocol: v2")
+        t.wait("plain-only")
+    finally:
+        t.stop()
+
+
+def sc_protected_ancestor_rename(proto):
+    """With /reg/pods protected, renaming the directory /reg moved the
+    protected subtree with no confirmation. It must ask for the protected
+    prefix's word first; a wrong word leaves everything in place."""
+    wipe()
+    put(proto, "/reg/pods/p1", "v1")
+    put(proto, "/reg/svc/s1", "v2")
+    t = TUI(f"-port {port_of(proto)} -protocol {proto} -protect /reg/pods")
+
+    def focus_reg():
+        # select() would enter a directory; put the cursor ON it instead.
+        t.wait("reg/")
+        t.keys("Home", "Down", delay=0.4)
+        assert t.focused_path() == "/reg", t.focused_path()
+    try:
+        focus_reg()
+        t.keys("C-r", delay=0.6)
+        t.keys("C-u"); t.type("moved")
+        t.keys("Tab", "Enter", delay=1.0)
+        t.wait("/reg/pods is protected", timeout=5)
+        assert get(proto, "/reg/pods/p1") == "v1", "renamed before confirmation"
+        t.type("reg")                      # the directory's own name: not enough
+        t.keys("Enter", delay=1.0)
+        t.wait("Cancelled")
+        t.keys("Escape", delay=0.4)
+        assert get(proto, "/reg/pods/p1") == "v1" and get(proto, "/moved/pods/p1") in (None, ""), \
+            "protected subtree moved on the wrong word"
+        # Now confirm properly: the rename goes through.
+        focus_reg()
+        t.keys("C-r", delay=0.6)
+        t.keys("C-u"); t.type("moved")
+        t.keys("Tab", "Enter", delay=1.0)
+        t.wait("/reg/pods is protected", timeout=5)
+        t.type("pods")
+        t.keys("Enter", delay=1.5)
+        deadline = time.time() + 6
+        while get(proto, "/moved/pods/p1") != "v1" and time.time() < deadline:
+            time.sleep(0.2)
+        assert get(proto, "/moved/pods/p1") == "v1", get(proto, "/moved/pods/p1")
+        assert get(proto, "/moved/svc/s1") == "v2"
+    finally:
+        t.stop()
+
+
+def sc_malformed_config_fails_closed():
+    """A config that sets read_only but does not parse used to be replaced by
+    the defaults — a read-write session against whatever -host said. It must
+    exit with a clear message and never open the UI."""
+    wipe()
+    cfg = os.path.join(STATE, "e2e-bad-config.json")
+    with open(cfg, "w") as f:
+        f.write('{"read_only": true, "port": %s,}' % V3)   # trailing comma, numeric port
+    r = subprocess.run([BIN, "-config", cfg, "-host", "127.0.0.1", "-port", V3, "-protocol", "v3"],
+                       capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+    assert r.returncode != 0, f"started despite a broken config (rc 0): {r.stderr}"
+    assert "cannot use config" in r.stderr and "e2e-bad-config.json" in r.stderr, r.stderr
+    # Control: the same settings in valid JSON start read-only.
+    with open(cfg, "w") as f:
+        json.dump({"read_only": True, "port": V3, "protocol": "v3"}, f)
+    t = TUI(f"-config {cfg}")
+    try:
+        t.wait("READ-ONLY")
+    finally:
+        t.stop()
+
+
+def sc_ttl_cas_protected(proto):
+    """VPS round finding: Ctrl+T read the value, the protected-prefix prompt
+    waited for the user, and the TTL write then put back the value it had
+    read — reverting a write made meanwhile. It must refuse instead."""
+    wipe()
+    put(proto, "/prot/k", "v1")
+    t = TUI(f"-port {port_of(proto)} -protocol {proto} -protect /prot")
+    try:
+        select(t, "/prot/k")
+        t.keys("C-t", delay=0.6)
+        t.type("300")
+        t.keys("Tab", "Enter", delay=0.8)
+        t.wait("/prot is protected")
+        put(proto, "/prot/k", "theirs")         # lands while the prompt is open
+        t.type("prot")
+        t.keys("Enter", delay=1.2)
+        t.wait("TTL not set", timeout=5)
+        assert get(proto, "/prot/k") == "theirs", "TTL change reverted a concurrent write: " + repr(get(proto, "/prot/k"))
+        t.keys("Enter", delay=0.6)               # dismiss
+        # Retrying on the current value works and keeps it.
+        t.keys("C-t", delay=0.6)
+        t.keys("C-u"); t.type("300")
+        t.keys("Tab", "Enter", delay=0.8)
+        t.wait("/prot is protected")
+        t.type("prot")
+        t.keys("Enter", delay=1.2)
+        t.wait("TTL:", timeout=5)
+        end = time.time() + 5
+        while not re.search(r"\((300|29\d)s\)", t.screen()):
+            assert time.time() < end, "TTL not applied on retry:\n" + t.screen()
+            time.sleep(0.2)
+        assert get(proto, "/prot/k") == "theirs"
+    finally:
+        t.stop()
+
+
+def sc_jump_read_once():
+    """Request audit: a jump reads its target once more for the details, not
+    two or three times (counted on the v3 cluster's own gRPC metrics)."""
+    wipe()
+    v3put("/jr/k", "v")
+    t = TUI(f"-port {V3} -protocol v3")
+    try:
+        t.wait("jr/")
+        time.sleep(1.5)
+        before = grpc_counts(V3)
+        goto(t, "/jr/k")
+        t.wait("Full path: /jr/k")
+        time.sleep(1.5)
+        d = {k: v - before.get(k, 0) for k, v in grpc_counts(V3).items() if v - before.get(k, 0) > 0}
+        d.pop("Alarm", None)                    # compose health checks, not ours
+        # jump read (Txn) + parent listing (Range) + nothing else from us; a
+        # health check may add a Range, never a Txn.
+        assert d.get("Txn", 0) == 1, f"jump read its target {d.get('Txn', 0)} times: {d}"
+    finally:
+        t.stop()
+
+
+def grpc_counts(port):
+    body = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10).read().decode()
+    out = {}
+    for line in body.splitlines():
+        m = re.match(r'^grpc_server_started_total\{[^}]*grpc_method="([^"]+)"[^}]*\} (\S+)$', line)
+        if m:
+            out[m.group(1)] = out.get(m.group(1), 0) + int(float(m.group(2)))
+    return out
+
+
+def sc_taken_targets(proto):
+    """Optimization round: create / rename / duplicate / F5 no longer read the
+    target first — the write itself refuses a taken path. Drive each through
+    the TUI onto a key and onto a directory: "Target exists" (or "already
+    exists in the other pane"), and nothing overwritten."""
+    wipe()
+    put(proto, "/t/src", "s")
+    put(proto, "/t/key", "orig")
+    put(proto, "/t/dir/child", "c")
+    put(proto, "/o/key", "other")
+    t = TUI(f"-port {port_of(proto)} -protocol {proto} -dual")
+
+    def refused(expect="Target exists"):
+        t.wait(expect, timeout=5)
+        t.keys("Enter", delay=0.5)          # dismiss
+        assert get(proto, "/t/key") == "orig" and get(proto, "/t/dir/child") == "c", "a refused write landed"
+        assert get(proto, "/t/src") == "s", "source changed"
+    try:
+        goto(t, "/t/")
+        t.wait("src")
+        for name in ("key", "dir"):
+            # create
+            t.keys("C-n", delay=0.6)
+            t.type(name); t.keys("Tab"); t.type("clobber")
+            t.keys("Tab", "Tab", "Enter", delay=1.0)
+            refused()
+            # rename src onto it
+            select(t, "/t/src")
+            t.keys("C-r", delay=0.6)
+            t.keys("C-u"); t.type(name)
+            t.keys("Tab", "Enter", delay=1.0)
+            refused()
+            # duplicate src onto it
+            select(t, "/t/src")
+            t.keys("C-d", delay=0.6)
+            t.keys("C-u"); t.type(name)
+            t.keys("Tab", "Enter", delay=1.0)
+            refused()
+        # F5 onto a taken key in the other pane
+        put(proto, "/o/src", "theirs")
+        t.keys("Tab"); goto(t, "/o/"); t.keys("Tab")
+        select(t, "/t/src")
+        t.keys("F5", delay=0.8)
+        refused("already exists in the other pane")
+        assert get(proto, "/o/src") == "theirs", "F5 overwrote the other pane's key"
+        # And a free target still works.
+        select(t, "/t/src")
+        t.keys("C-d", delay=0.6)
+        t.keys("C-u"); t.type("fresh")
+        t.keys("Tab", "Enter", delay=1.0)
+        deadline = time.time() + 5
+        while get(proto, "/t/fresh") != "s":
+            assert time.time() < deadline, "copy to a free name did not land"
+            time.sleep(0.2)
+    finally:
+        t.stop()
+
+
+REVIEW = [("r-tls-no-plaintext-fallback", sc_tls_no_plaintext_fallback),
+          ("r-jump-read-once", sc_jump_read_once),
+          ("r-malformed-config", sc_malformed_config_fails_closed)]
+for _p in ("v3", "v2"):
+    REVIEW += [(f"r-protected-ancestor-{_p}", lambda p=_p: sc_protected_ancestor_rename(p)),
+               (f"r-ttl-cas-{_p}", lambda p=_p: sc_ttl_cas_protected(p)),
+               (f"r-taken-targets-{_p}", lambda p=_p: sc_taken_targets(p))]
+
+
 GAPS = [("g-config-live", sc_config_file_live), ("g-rapid-nav", sc_rapid_nav_live),
         ("g-v2-dir-ttl", sc_v2_dir_ttl), ("g-history-restore", sc_history_restore_live),
         ("g-big-dir", sc_big_dir_live), ("g-tls", sc_tls)]
@@ -1876,7 +2110,7 @@ SCENARIOS += [
     ("unreachable", sc_unreachable),
     ("v2-ttl-expiry", sc_v2_ttl_expiry),
     ("v3-lease-expiry", sc_v3_lease_expiry),
-] + ROUND2 + ROUND3 + GAPS + FAULTS + ROUNDB + VPS
+] + ROUND2 + ROUND3 + GAPS + REVIEW + FAULTS + ROUNDB + VPS
 
 
 def ensure_auth():

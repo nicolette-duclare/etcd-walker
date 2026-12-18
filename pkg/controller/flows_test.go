@@ -88,6 +88,43 @@ func TestCreateRefusesExistingPath(t *testing.T) {
 	}
 }
 
+// Optimization round: the existence check rides on the create itself — no
+// read beforehand.
+func TestCreateDoesNotReadFirst(t *testing.T) {
+	f := &fakeModel{}
+	c := newTestController(f)
+	c.updateList()
+	f.getCalls = map[string]int{}
+
+	c.create()
+	form := formOnScreen(t, c)
+	setCreateForm(form, "k", "v", false)
+	pressButton(t, form, "Save")
+
+	if f.createCalls != 1 {
+		t.Errorf("create calls = %d, want 1", f.createCalls)
+	}
+	if n := f.getCalls["/k"]; n > 1 {
+		t.Errorf("/k read %d times; only the details refresh after the create may read it", n)
+	}
+}
+
+// A dry run performs no write, so the journal wrapper checks the path itself:
+// rehearsing a create over an existing key must still be refused.
+func TestDryRunCreateStillRefusesExistingPath(t *testing.T) {
+	f := &fakeModel{gets: map[string]*model.Node{"/taken": {Name: "/taken"}}}
+	w := newJournaling(f, &Journal{}, true)
+	if _, ok := model.AsExists(w.Create("/taken", "v", false)); !ok {
+		t.Errorf("dry-run create over an existing key was not refused")
+	}
+	if f.createCalls != 0 {
+		t.Errorf("dry run reached the model's write")
+	}
+	if err := w.Create("/free", "v", false); err != nil || f.createCalls != 0 {
+		t.Errorf("dry-run create of a free path: err %v, model writes %d", err, f.createCalls)
+	}
+}
+
 func TestCreateWritesKeyAndDir(t *testing.T) {
 	f := &fakeModel{}
 	c := newTestController(f)

@@ -107,8 +107,27 @@ func measure(t *testing.T, name string, op func() error) rpcDelta {
 			d[m] = v - before[m]
 		}
 	}
+	discountHealthChecks(d)
 	t.Logf("%-34s %4d RPCs  %8s  %s", name, d.total(), took.Round(time.Millisecond), d)
 	return d
+}
+
+// discountHealthChecks removes probes that are not ours from a delta. The
+// hermetic clusters are health-checked every second by `etcdctl endpoint
+// health`, which costs the server one Range (of the key "health") and one
+// AlarmList — so a probe landing inside a measurement window inflated it by a
+// Range and failed a budget at random (seen locally: Search "cost" Range=2
+// Alarm=1). The walker never lists alarms, so each Alarm marks exactly one
+// probe and its Range.
+func discountHealthChecks(d rpcDelta) {
+	n := d["Alarm"]
+	if n == 0 {
+		return
+	}
+	delete(d, "Alarm")
+	if d["Range"] -= n; d["Range"] <= 0 {
+		delete(d, "Range")
+	}
 }
 
 func budget(t *testing.T, name string, d rpcDelta, max int) {
@@ -276,6 +295,14 @@ func TestIntegrationRPCBudgetWrites(t *testing.T) {
 	budget(t, "SetTTL(new lease)", measure(t, "SetTTL(new lease)", func() error { return m.SetTTL(p+"/k", "v2", 300) }), 3)
 	budget(t, "SetTTL(replace lease)", measure(t, "SetTTL(replace lease)", func() error { return m.SetTTL(p+"/k", "v2", 600) }), 5)
 	budget(t, "MkDir", measure(t, "MkDir", func() error { return m.MkDir(p + "/d") }), 1)
+	// Create checks the path is free in the same request as the write.
+	budget(t, "Create(key)", measure(t, "Create(key)", func() error { return m.Create(p+"/new", "v", false) }), 1)
+	budget(t, "Create(taken)", measure(t, "Create(taken)", func() error {
+		if _, ok := AsExists(m.Create(p+"/new", "v", false)); !ok {
+			return fmt.Errorf("taken path not refused")
+		}
+		return nil
+	}), 1)
 	budget(t, "Del", measure(t, "Del", func() error { return m.Del(p + "/k") }), 1)
 }
 
@@ -348,5 +375,74 @@ func TestIntegrationRPCBudgetV2Import(t *testing.T) {
 	got, _ := m.Export(p + "-copy")
 	if len(got) != 150 {
 		t.Errorf("copy has %d keys, want 150", len(got))
+	}
+}
+
+var sentBytesRe = regexp.MustCompile(`^etcd_network_client_grpc_sent_bytes_total(?:\{[^}]*\})? ([0-9.e+]+)$`)
+
+// grpcSentBytes reads how many bytes the server has sent to gRPC clients.
+func grpcSentBytes(t *testing.T) float64 {
+	t.Helper()
+	resp, err := http.Get(metricsURL())
+	if err != nil {
+		t.Skipf("etcd metrics unreachable (%v)", err)
+	}
+	defer resp.Body.Close()
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		if m := sentBytesRe.FindStringSubmatch(sc.Text()); m != nil {
+			v, _ := strconv.ParseFloat(m[1], 64)
+			return v
+		}
+	}
+	t.Skip("server does not export etcd_network_client_grpc_sent_bytes_total")
+	return 0
+}
+
+// VPS round request audit: the details pane counted a directory's children by
+// listing its whole subtree, on every cursor move. DirSummaryAt is one request
+// that transfers at most dirSummarySample key names, whatever the subtree size.
+func TestIntegrationRPCBudgetDirSummaryIsBounded(t *testing.T) {
+	m := integrationModel(t)
+	p := scratch(t, m)
+	n := 3 * dirSummarySample
+	items := make(map[string]string, n)
+	for i := 0; i < n; i++ {
+		items[fmt.Sprintf("%s/big/sub%02d/a-rather-long-key-name-%06d", p, i%40, i)] = "v"
+	}
+	items[p+"/big/plain"] = "v"
+	if _, _, err := m.Import(items, true); err != nil {
+		t.Fatal(err)
+	}
+
+	b0 := grpcSentBytes(t)
+	var sum DirSummary
+	d := measure(t, "DirSummary(3001 keys)", func() (err error) { sum, err = m.DirSummaryAt(p+"/big", 0); return })
+	b1 := grpcSentBytes(t)
+	if _, err := m.Ls(p + "/big"); err != nil {
+		t.Fatal(err)
+	}
+	b2 := grpcSentBytes(t)
+	t.Logf("bytes sent: summary %.0f, full listing %.0f", b1-b0, b2-b1)
+
+	budget(t, "DirSummary(3001 keys)", d, 1)
+	if sum.Complete || sum.Total != int64(n+1) {
+		t.Errorf("summary = %+v, want incomplete with Total %d", sum, n+1)
+	}
+	if sum.Subdirs == 0 || sum.Subdirs > 40 {
+		t.Errorf("subdirs = %d, want 1..40 from the sample", sum.Subdirs)
+	}
+	if b1-b0 > (b2-b1)/2 {
+		t.Errorf("summary sent %.0f bytes, not bounded vs the %.0f-byte listing", b1-b0, b2-b1)
+	}
+
+	// A small directory is exact.
+	small, err := m.DirSummaryAt(p+"/big/sub01", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !small.Complete || small.Keys != n/40 || small.Total != int64(n/40) {
+		t.Errorf("small summary = %+v, want complete with %d keys", small, n/40)
 	}
 }

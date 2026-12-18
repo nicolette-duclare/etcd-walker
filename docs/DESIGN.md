@@ -64,6 +64,10 @@ etcd-walker/
 │   │   ├── watch.go            Watch/Ping for live mode, ConflictError (§15)
 │   │   ├── cas_watch_test.go   CAS saves + watch/ping against fakes (§15)
 │   │   ├── tls_test.go         explainTLS against throwaway TLS servers
+│   │   ├── tls_downgrade_test.go no cleartext fallback, half keypairs refused (B-35)
+│   │   ├── setttl_cas_test.go  conditional TTL writes (B-37)
+│   │   ├── create_test.go      Create is one conditional write (B-39, B-40)
+│   │   ├── dirsummary_test.go  bounded directory counts, childPath (B-38)
 │   │   ├── v3backend_test.go   in-memory fakeKV exercises the v3 backend
 │   │   ├── v2backend_test.go   fake KeysAPI exercises the v2 backend
 │   │   ├── model_test.go       Model→backend delegation wiring
@@ -73,6 +77,7 @@ etcd-walker/
 │   │   ├── rpc_budget_integration_test.go `integration`: per-op cost from server metrics
 │   │   ├── corner_integration_test.go `integration`: odd keys, big values, batch limits
 │   │   ├── scoped_auth_integration_test.go `integration`: prefix-scoped and one-key users
+│   │   ├── target_free_integration_test.go `integration`: writes refuse taken targets (B-40)
 │   │   └── helpers_test.go
 │   ├── controller/          UI state + keybindings + business glue
 │   │   ├── controller.go
@@ -95,6 +100,10 @@ etcd-walker/
 │   │   ├── integration_test.go `integration`-tagged: delete/restore + history
 │   │   ├── flows_test.go       dialog flows driven headlessly (create/dup/jump)
 │   │   ├── focus_test.go       cursor-burst coalescing of details reads (B-31)
+│   │   ├── request_budget_test.go model calls per UI action (§5.7)
+│   │   ├── dirsummary_test.go  directory details from DirSummaryAt
+│   │   ├── protect_tree_test.go subtree ops vs protected prefixes below them (B-41)
+│   │   ├── target_free_test.go create/rename/duplicate/F5 onto taken targets (B-40)
 │   │   └── helpers_test.go
 │   ├── view/                tview-based TUI rendering
 │   │   ├── view.go
@@ -156,8 +165,10 @@ The boot sequence ([cmd/etcd-walker/main.go](../cmd/etcd-walker/main.go)) is:
    here.
 3. Call `config.Load(path)` to read the JSON file. Missing file is **not**
    an error; `Load` returns `(nil, nil)` so the program just keeps the
-   defaults. A file that exists but cannot be read or parsed is logged as a
-   warning and ignored — startup continues on defaults.
+   defaults. A file that exists but cannot be read or parsed stops startup
+   with exit status 2 (B-36): it may be the file that sets `read_only` or
+   `protected_prefixes`, so carrying on with the defaults would be the unsafe
+   guess.
 4. Hand the config and the flag bundle to `resolve()`, which seeds the
    hard-coded defaults (host `127.0.0.1`, port `2379`, protocol `auto`; the
    5 s timeout default is applied by the model when `TimeoutSeconds` is 0),
@@ -218,7 +229,8 @@ type backend interface {
     get(path string, rev int64) (*Node, error)
     revision() (int64, error)
     set(path, value string) error
-    setTTL(path, value string, ttlSeconds int64) error
+    setTTL(path, value string, ttlSeconds, leaseID, expectModRev int64) error // CAS when expectModRev > 0
+    dirSummary(dir string, rev int64, sample int) (DirSummary, error)   // bounded child counts
     setKeep(path, value string, leaseID, ttlSeconds, expectModRev int64) error // CAS when expectModRev > 0 (§15.2)
     mkdir(path string) error
     del(path string) error
@@ -250,7 +262,9 @@ Two implementations satisfy it:
   `*clientv3.Client` satisfies in production and a `fakeLessor` satisfies in
   tests), and the full `*clientv3.Client` for `Auth.AuthStatus` and `Close`.
   It also keeps the dial address and TLS config so a failed probe can be
-  explained by a direct handshake (`explainTLS`, B-23).
+  explained by a direct handshake (`explainTLS`, B-23). Half a client
+  keypair (`TLSCertFile` without `TLSKeyFile`, or the reverse) is refused
+  rather than silently dropped (B-35).
   Splitting the lease methods out is what made the B-1 fix testable (§12).
   Speaks gRPC, supports auth and TLS. `close()` releases the client;
   `NewModel` calls it on any path that abandons a dialled backend, so a
@@ -275,6 +289,13 @@ worth calling out:
   the server's "already exists" being the skip — no read first.
 * `Model.SetTTL(key, value, ttlSeconds)` — pass-through to `setTTL`; sets or
   clears a key's expiry (see §5.5).
+* `Model.SetTTLAt(key, value, ttlSeconds, leaseID, expectModRev)` — the
+  conditional form the TTL dialog uses: the write applies only if the key is
+  still at `expectModRev` (v3 `Txn` compare, v2 `PrevIndex`), else a
+  `*ConflictError` and nothing written. Passing the lease the caller already
+  read spares v3 its own read of the old lease.
+* `Model.DirSummaryAt(dir, rev)` — child counts for the details pane in one
+  bounded request (§5.7).
 * `Model.SetKeepTTL(key, value, leaseID, ttlSeconds, expectModRev)` —
   pass-through to `setKeep`; writes a new value while keeping the key's
   existing expiry (see §5.5). A non-zero `expectModRev` makes it a
@@ -285,6 +306,11 @@ worth calling out:
   unless values are being searched.
 * `Model.History(key, limit)` — the stored versions of a key, newest first
   (v3 only; see §5.6). Returns `[]*Revision` plus a limit-truncation flag.
+* `Model.Create(path, value, isDir)` — a new key or directory, only where
+  nothing is yet: one request (v3 `Txn` comparing that neither the key nor
+  anything under `path/` exists; v2 a create with `prevExist=false`). A taken
+  path is `*ExistsError`. `CopyKey` and `RenameKey` write their target the same
+  create-only way, so none of the three needs a read first.
 * `Model.CopyKey` / `Model.CopyDir` — duplicate a key or a whole subtree,
   carrying leases (v3) / TTLs (v2) along; overlapping source/target is
   rejected by `copyDirGuard`. Renames reuse the same copy machinery
@@ -347,7 +373,10 @@ in listings by contract.
 
 For v3, `Options.TLSEnabled`, `TLSCAFile`, `TLSCertFile`, `TLSKeyFile`
 and `TLSSkipVerify` are folded into a `*tls.Config` and attached to the
-gRPC dial options. `TimeoutSeconds` (default 5) becomes the
+gRPC dial options. TLS never falls back to cleartext (B-35): with TLS
+enabled `NewModel` refuses `-protocol v2`, and `auto` reports the failed v3
+connection instead of trying v2, which would send the session and any
+credentials unencrypted. `TimeoutSeconds` (default 5) becomes the
 `DialTimeout` and the per-request `context.WithTimeout` budget so a
 broken server cannot hang the UI. Whole-subtree operations get stretched
 budgets: directory rename/copy use `4×` (min 20 s, `treeTimeout`) — per
@@ -367,7 +396,8 @@ always `0` on v2). The two backends source the expiry fields differently
 because etcd implements expiry differently across the protocol versions:
 
 * **v3** has no per-key TTL; expiry is modelled with **leases**. To set a
-  TTL, `setTTL` reads the key's *current* lease, grants a fresh one with
+  TTL, `setTTL` reads the key's *current* lease (unless the caller passed it
+  with a revision to compare against), grants a fresh one with
   `Lease.Grant(ctx, seconds)`, `Put`s the key with `clientv3.WithLease(id)`,
   and finally hands the superseded lease to `revokeIfOrphaned` so it does not
   linger as an orphan that keeps ticking server-side. A `ttlSeconds <= 0`
@@ -467,7 +497,30 @@ that came out of it:
   store revision; the watches' backwards-revision check (B-21) reuses it
   when it is recent and at least as new as what the watch has seen, instead
   of each pane polling on its own.
-* **Cursor bursts cost two reads, not one per row** (§7).
+* **Cursor bursts cost two reads, not one per row** (§7) — over keys and
+  directories alike.
+* **A UI action reads each key once.** After a write the list is rebuilt
+  with the focus handler muted (`relistAndSelect`) and the details drawn
+  once; a jump shows the node it has just read (`fillDetailsKnown`) instead
+  of reading it twice more; time travel's readability probe is the listing
+  it shows.
+* **Existence checks ride on the write.** Create, key copy and key rename
+  refuse a taken target in the same request that writes it (§5), instead of
+  the UI reading the target first: a request less each, and no window in
+  which a concurrent write there is overwritten.
+* **v2 bulk writes run 8 at a time.** v2 has no transactions, so a tree copy,
+  a rename or an import is one request per key; `runParallel` keeps
+  `v2Parallel` (8) of them in flight. Directories are still created first,
+  parent before child (an explicit create carries a directory's own TTL).
+  After a failure no new request starts. Same requests, a fraction of the
+  wall time on a slow link.
+* **Directory details never list the subtree.** On v3 a prefix listing is
+  recursive, so counting a directory's children by listing it transferred
+  every key name below it on each cursor move. `dirSummary` is one keys-only
+  `Range` limited to 1000 names; the server's `Count` still gives the exact
+  number of keys in the subtree, and the child counts are shown as lower
+  bounds ("at least") when the sample did not cover it. v2 has real
+  directories, so there it is one non-recursive listing.
 
 | Operation (300 keys, 140 ms RTT) | before | after |
 |---|---|---|
@@ -479,6 +532,31 @@ that came out of it:
 | Live idle, 20 s, two panes | 15 RPCs | 5 RPCs |
 | Cursor burst over 20 keys (held arrow) | 20 RPCs, 3.0 s | 2 RPCs, 0.2 s |
 | Import, 150 of 300 exist | 600 RPCs, 1 min 26 s | 4 RPCs, 0.6 s |
+
+UI actions, measured end to end through the TUI on the server's counters
+(`test/e2e/perf.py`, VPS round 2; requests v3 / v2, and bytes the v3 server
+sent):
+
+| Action | before | after |
+|---|---|---|
+| Jump to a key (`Ctrl+J`) | 3 / 3 | 2 / 2 |
+| Set a TTL (v3: conditional write, no separate lease read) | 7 / 4 | 6 / 4 |
+| Time travel to a revision | 3 req, 8.3 KiB | 2 req, 4.2 KiB |
+| Live refresh after one external change | 4 / 3 | 3 / 3 |
+| Focus a directory of 3000 keys | 152 KiB | 51 KiB (capped at 1000 names) |
+
+The next round (VPS round 3, same method; requests v3 / v2):
+
+| Action | before | after |
+|---|---|---|
+| Create a key | 4 / 4 | 3 / 3 |
+| Rename a key | 5 / 6 | 4 / 5 |
+| Copy a key to the other pane (F5) | 5 / 5 | 3 / 3 |
+| Copy a 200-key directory, v2, +100 ms per response | 205 req, 21.7 s | 205 req, 4.2 s |
+| Rename a 200-key directory, v2, +100 ms per response | 206 req, 22.3 s | 206 req, 4.9 s |
+
+(`perf.py --latency 100` adds the delay inside the perf etcd containers with
+`tc netem`; it needs root.)
 
 ---
 
@@ -690,7 +768,9 @@ preview adapts to the value: JSON objects/arrays are re-indented
 non-UTF8 values get an xxd-style hex dump of the first 256 bytes
 (`hexDump`). All preview text passes through `tview.Escape` so `[…]`
 sequences in values are not eaten as color tags. For directories it instead
-does a `paneLs` (at the pane's revision) to report child/subdir/key counts.
+asks `DirSummaryAt` (at the pane's revision) for child/subdir/key counts and
+the number of keys in the subtree — one bounded request, never a listing of
+the subtree (§5.7); counts from a partial sample are shown as lower bounds.
 
 Because v3 listings are keys-only (§5.3), this on-focus re-read is also
 what populates the value in the details pane and in the edit dialogs.
@@ -747,8 +827,11 @@ keys and whole subtrees.
 `setTTL` is keys-only (directories are rejected): the dialog accepts either
 a bare number of seconds or a Go duration string (`1h30m`, `90m`, `45s`),
 parsed by `parseTTLInput` (`0`/empty clears expiry). It re-writes the key
-with its current value via `model.SetTTL`, then refreshes the listing and
-details.
+with the value it re-read when Save was pressed via `model.SetTTLAt`,
+conditional on that read's mod revision: a write landing in between (for
+instance while a protected-prefix confirmation is open) makes it refuse with
+"TTL not set" instead of putting the old value back. It then refreshes the
+listing and details once (`relistAndSelect`).
 
 A later value edit (`Ctrl+E`) goes through `model.SetKeepTTL`, which
 re-attaches the key's lease (v3) or re-applies its TTL (v2), so editing a
@@ -847,7 +930,7 @@ trace without disturbing the interface.
 
 ### 9.3 Versioning
 
-The user-facing version (currently **0.15.1**) lives in exactly one place
+The user-facing version (currently **0.16.0**) lives in exactly one place
 since F-3: `var Version` in [pkg/version/version.go](../pkg/version/version.go).
 
 * The header and `etcd-walker -version` read it. `-version` prints version,
@@ -997,12 +1080,14 @@ Several layers; all but the TUI request profile run from the Makefile:
 | Coverage | `make cover` | Prints the total; `coverage.out` is git-ignored. |
 | Integration | `make test-integration` | The `integration`-tagged suites in `pkg/model` and `pkg/controller`, against a **real etcd**. With no `ETCD_WALKER_TEST_ENDPOINT` it is hermetic ([test/e2e/integration.sh](../test/e2e/integration.sh)): it brings up its own etcd from the e2e compose file on free loopback ports and tears it down afterwards. Pass 1 uses default limits and runs everything: v3 and its `/metrics` for the request budgets, v2, and an auth cluster with a user scoped to `/app/` and one that may read only `/cfg/k`. Pass 2 runs the model suite against `etcd-limits` (`--max-txn-ops=16`, `--max-request-bytes=64 KiB`, compose profile `integration`), where every batch must shrink and still succeed. The budgets are skipped there because they assume default limits. With the endpoint set (as CI does), it uses that cluster. |
 | Request budgets | `make test-integration` (needs etcd's `/metrics` on the client port) | `rpc_budget_integration_test.go`: every model operation's cost read from the **server's** counters (`grpc_server_started_total`, v2 `etcd_http_received_total`), asserted against a budget — a bulk write turned back into a request-per-key loop fails here while every functional test passes. Use an etcd nothing else talks to. |
-| TUI request profile | `python3 test/e2e/perf.py --bin … [--compare old.json]` | The real binary's per-action request counts (startup, cursor moves and bursts, live idle, a live change, history, a 2000-key directory), for comparing two builds. |
+| TUI request profile | `python3 test/e2e/perf.py --bin … [--compare old.json] [--latency MS]` | The real binary's per-action request counts and v3 bytes sent (startup, cursor moves and bursts, live idle, a live change, history, a 2000-key directory, create/rename/copy/TTL/jump/time travel), for comparing two builds. `--latency` adds delay inside the perf etcd containers with `tc netem` (root) to time bulk writes on a slow link. |
 | End-to-end | `make e2e` | Hermetic: the real binary in tmux against its own dockerised v3, v2, auth and TLS clusters (§15.3). |
 
 ```bash
 make test-integration                     # own etcd v3/v2/auth/limits via docker compose
 make test-integration IT="-run Budget"    # extra go test flags for the compose run
+make integration-bins                     # prebuild the suites into build/itest, then on a
+EW_TEST_BINS=build/itest test/e2e/integration.sh  # host with docker but no Go
 ETCD_WALKER_TEST_ENDPOINT=10.0.0.5:2379 \
 ETCD_WALKER_TEST_V2_ENDPOINT=10.0.0.5:2479 make test-integration
 make e2e                                  # needs docker compose, tmux, python3, openssl
@@ -1092,7 +1177,7 @@ Findings from the July 2026 review (B-1..B-6), the August 2026 deep review
 before they were taken on), a follow-up review of the 0.9.0 safety work
 (B-14..B-16) and of the test/CI round (B-17..B-18), and the November 2026
 end-to-end rounds against real clusters (B-19..B-21), and the gap review,
-hermetic TLS scenario and VPS fault rounds that followed them (B-22..B-26), and the December 2026 VPS round on request economy (B-27..B-34). All are fixed; the limitations below stand. Bugs carry a `B-`
+hermetic TLS scenario and VPS fault rounds that followed them (B-22..B-26), the December 2026 VPS round on request economy (B-27..B-34), and the deep review and VPS rounds 2–3 that followed it (B-35..B-41). All are fixed; the limitations below stand. Bugs carry a `B-`
 id, limitations an `L-` id; the roadmap references them.
 
 ### Bugs / hazards — all fixed
@@ -1136,6 +1221,13 @@ id, limitations an `L-` id; the roadmap references them.
 | B-32 | `model.go` `probe`, `getPair` | *(VPS round, pre-existing)* A user whose role covers only a prefix — `readwrite /app/`, the usual multi-tenant setup — could not start the walker at all: the startup probe reads `/` and treated `permission denied` as a failed connection. Nor could they jump into `/app/`: resolving it read the key `/app`, outside the grant, and gave up on the denial. The probe now takes `permission denied` as "reachable and logged in" (bad or missing credentials fail with other errors), and `get` falls back to probing below a key it may not read. `/` itself still shows its honest permission error. | 2026-12-08 |
 | B-33 | `model.go` `historyByWatch`, `noteRev`; `watch.go` | *(review of this round's changes)* Three regressions in the new code, caught before release. (1) When the cluster had been compacted past the key's live version, the history replay restarted the watch at the compaction point and waited out its 2×timeout (~10 s) for events that could not come; it now gives up at once and the walk answers. (2) A revision observation was stamped when its response was handled, so a ping served at R but handled after the watch delivered R+1 looked fresh and triggered a false "cluster went backwards" restart; observations are now stamped at send time and an earlier-sent one never overwrites a later one. (3) After a genuine backwards restart, the new watch could start from the old cluster's cached revision; it now asks afresh. | 2026-12-08 |
 | B-34 | `model.go` `isBatchTooBig` | *(VPS round 5, server with `--max-request-bytes=65536`)* A transaction past the server's gRPC receive limit (`--max-request-bytes` + 512 KiB) is refused before etcd sees it, as `ResourceExhausted: received message larger than max`. That error was not taken for "batch too big", so a batched import or copy failed outright instead of shrinking. It now shrinks; a single value too big for the server still fails, naming that key (errors of a multi-key batch now say so). | 2026-12-08 |
+| B-35 | `model.go` `NewModel`, `newV3Backend` | *(deep review)* With TLS enabled, `auto` fell back to v2 when the v3 connection failed — and v2 only speaks plain HTTP, so the session and its basic-auth credentials went in cleartext to the endpoint TLS was meant to protect; `-protocol v2` with TLS did the same. Half a client keypair (cert without key, or the reverse) was dropped silently, so mTLS failed later with a handshake error that never named the missing file. All three are now refused up front (§5.4). | 2026-12-19 |
+| B-36 | `main.go` | *(deep review)* A config file that existed but could not be read or parsed was logged as a warning and ignored, so a broken file that set `read_only` or `protected_prefixes` started a read-write, unprotected session behind a warning the TUI painted over at once. Startup now fails closed (§3). | 2026-12-19 |
+| B-37 | `controller.go` `setTTL`; `model.go` `SetTTLAt` | *(deep review)* The TTL dialog re-read the key and then wrote it unconditionally: a write landing in between (for instance while a protected-prefix confirmation was open) was overwritten with the old value. The write is now conditional on the read's mod revision (v3 `Txn`, v2 `PrevIndex`) and refuses with "TTL not set"; it also spares v3 its own read of the old lease. | 2026-12-19 |
+| B-38 | `model.go` v3 `ls`, `countChildren` (`childPath`) | *(VPS round 2, corner cases)* A key written with a trailing slash (`/d/`) was normalised before the prefix was stripped, so it no longer carried the prefix `/d/` and appeared inside `/d` as a phantom child `d`. The prefix is now stripped from the raw key. | 2026-12-19 |
+| B-39 | `controller.go` conflict *recreate* | *(VPS round 3)* *Recreate* for a key deleted while it was being edited wrote unconditionally: if someone recreated the key while the dialog was open, their value was lost. It is now create-only and, when the key is taken, returns to the conflict dialog against their revision. | 2026-12-19 |
+| B-40 | `controller.go` `create`/`rename`/`duplicate`, `panes.go` `crossTransfer`; `model.go` `copyKey`/`renameKey` | *(VPS round 3)* The UI checked that a target was free with a read, then wrote it unconditionally, so a key created there in between was overwritten. Key create, copy, rename and F5/F6 now write create-only (`Model.Create`; v3 `Txn` on `targetFree`, v2 `prevExist=false`) and report a taken target as `*ExistsError` — one request fewer each (§5.7). Directory copy and rename span several requests and still read first. | 2026-12-19 |
+| B-41 | `controller.go` `Policy.protectsTree`, `panes.go` | *(deep review)* Protected prefixes were checked against a directory operation's own path only, so deleting, renaming or moving `/` or any parent of `/registry` rewrote the protected tree without the confirmation (§13). | 2026-12-19 |
 
 **B-1 fix** — `setTTL` now delegates the cleanup to `revokeIfOrphaned`, which
 resolves the superseded lease with `TimeToLive(..., WithAttachedKeys())` and
@@ -1176,7 +1268,7 @@ roadmap N-1 (CAS-safe writes via `Txn`/`ModRevision`) is the real fix.
 | L-6 | Each key focus re-reads the key (`Get`, plus `TimeToLive` when leased) synchronously on the UI thread. A cursor burst costs only its first and last read (`onFocus`), but a single move on a slow link still waits one round trip. |
 | L-7 | OSC52 clipboard fallback refuses payloads > 10 kB (`ErrTooLarge`) rather than truncating. |
 | ~~L-8~~ | ~~No live refresh~~ — lifted by F-1 (§15.1); live mode is opt-in. |
-| L-9 | Only the value editor and revision restore are compare-and-swap (N-1, §15.2). `setTTL` re-reads immediately before writing (B-7) but is still last-write-wins, as are the copy-then-delete loops of L-5. |
+| L-9 | The value editor, revision restore, the TTL dialog (B-37) and the create-only writes of create/copy/rename/recreate (B-39, B-40) are conditional; the copy-then-delete loops of L-5 are still last-write-wins per key. |
 | L-10 | Live refresh is opt-in (`Ctrl+L` / `-live`); without it a listing changes only after an in-app action. The watch covers the directory's whole subtree, so a change deep below a busy prefix still costs a (coalesced, ≤ 1 per 500 ms) re-list of the level on screen. |
 | L-11 | Time travel (`Ctrl+G`) needs v3 and reaches only back to the compaction point. The v2 store keeps no past revisions, so `Ctrl+G` refuses there rather than presenting current data as history. |
 | L-12 | Undo snapshots cover recursive *directory* deletes only (a single key is recoverable from its own revision history on v3). They are written unencrypted, exactly like an export, and are never pruned automatically — `Ctrl+U` deletes them. |
@@ -1214,6 +1306,14 @@ itself and everything beneath it, and nothing else: `/reg` does not protect
 strings.HasPrefix(target, pfx+"/")` rather than a bare string prefix. A bare
 `"/"` protects the whole keyspace; blank entries are ignored so a trailing
 comma in `-protect` cannot become a prefix that matches everything.
+
+`Policy.protectsTree(dir)` is the check for operations on a whole subtree
+(recursive delete, directory rename, F5/F6 of a directory, Ctrl+D of a
+directory). It also matches a protected prefix *below* `dir`: deleting or
+renaming `/registry` rewrites `/registry/pods` even though `/registry` is not
+under it. Such operations pass their directories in `guard.trees` rather than
+`guard.paths`. Before this, protection was checked on the directory's own path
+only, so an ancestor walked straight past it (B-41).
 
 ### 13.2 The `guarded` funnel
 
@@ -1437,7 +1537,10 @@ from it would describe a node nobody is looking at.
 and go through `guarded` like any other write, so read-only, protected
 prefixes, dry-run and the journal all cover them for free. Writing into a pane
 that is pinned to a revision is refused: the data would land somewhere that
-pane cannot show.
+pane cannot show. A key transfer checks its target in the write itself (no
+read first); a directory transfer spans several requests and still reads
+first. After a copy only the target pane is listed again — the source pane's
+directory did not change, unless the target lies inside it.
 
 **The focus trap.** `tview` resolves focus when the root is set, by descending
 into the root primitive's items. The first draft rooted the layout `Flex`
@@ -1532,8 +1635,10 @@ key's *live* lease/TTL re-read at that moment — so a third writer landing
 while the dialog is open is caught again rather than clobbered unseen
 (`TestConflictOverwriteDoesNotClobberWriteMadeWhileDialogOpen`), *reload* reopens
 the editor on the server's value, *keep editing* (also `Esc`) returns to the
-editor with the text intact. A deleted key offers *recreate* (unconditional,
-permanent — its lease may be gone), keep editing, or *discard*. The protected-
+editor with the text intact. A deleted key offers *recreate* (permanent — its
+lease may be gone — and create-only: if someone recreated the key while the
+dialog was open, it returns to the conflict dialog against their revision
+instead of overwriting it), keep editing, or *discard*. The protected-
 prefix confirmation happens once, before the first attempt; resolving a
 conflict does not ask again.
 

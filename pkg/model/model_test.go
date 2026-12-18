@@ -31,8 +31,16 @@ func (r *recordingBackend) get(key string, rev int64) (*Node, error) {
 }
 func (r *recordingBackend) revision() (int64, error)    { r.note("revision"); return 7, nil }
 func (r *recordingBackend) set(key, value string) error { r.note("set", key, value); return nil }
-func (r *recordingBackend) setTTL(key, value string, ttl int64) error {
-	r.note("setTTL", key, value, ttl)
+func (r *recordingBackend) create(path, value string, isDir bool) error {
+	r.note("create", path, value, isDir)
+	return nil
+}
+func (r *recordingBackend) dirSummary(dir string, rev int64, sample int) (DirSummary, error) {
+	r.note("dirSummary", dir, rev, sample)
+	return DirSummary{}, nil
+}
+func (r *recordingBackend) setTTL(key, value string, ttl, lease, expect int64) error {
+	r.note("setTTL", key, value, ttl, lease, expect)
 	return nil
 }
 func (r *recordingBackend) setKeep(key, value string, leaseID, ttl, rev int64) error {
@@ -93,7 +101,8 @@ func TestModelDelegatesToBackend(t *testing.T) {
 		{"Ls", func(m *Model) { m.Ls("/d") }, "ls", []interface{}{"/d", int64(0)}},
 		{"Get", func(m *Model) { m.Get("/k") }, "get", []interface{}{"/k", int64(0)}},
 		{"Set", func(m *Model) { m.Set("/k", "v") }, "set", []interface{}{"/k", "v"}},
-		{"SetTTL", func(m *Model) { m.SetTTL("/k", "v", 60) }, "setTTL", []interface{}{"/k", "v", int64(60)}},
+		{"SetTTL", func(m *Model) { m.SetTTL("/k", "v", 60) }, "setTTL", []interface{}{"/k", "v", int64(60), int64(0), int64(0)}},
+		{"SetTTLAt", func(m *Model) { m.SetTTLAt("/k", "v", 60, 7, 42) }, "setTTL", []interface{}{"/k", "v", int64(60), int64(7), int64(42)}},
 		{"SetKeepTTL", func(m *Model) { m.SetKeepTTL("/k", "v", 7, 30, 11) }, "setKeep", []interface{}{"/k", "v", int64(7), int64(30), int64(11)}},
 		{"MkDir", func(m *Model) { m.MkDir("/d") }, "mkdir", []interface{}{"/d"}},
 		{"Del", func(m *Model) { m.Del("/k") }, "del", []interface{}{"/k"}},

@@ -586,7 +586,7 @@ func TestModelSetKeepTTL(t *testing.T) {
 // means no lease/revoke RPCs are attempted when only the fake KV is wired up.
 func TestV3SetTTLClearWritesValue(t *testing.T) {
 	b, kv := newTestBackend(map[string]string{"/k": "old"})
-	if err := b.setTTL("/k", "fresh", 0); err != nil {
+	if err := b.setTTL("/k", "fresh", 0, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if kv.store["/k"] != "fresh" {
@@ -598,7 +598,7 @@ func TestV3SetTTLClearWritesValue(t *testing.T) {
 // (b.lessor == nil) setTTL must report the limitation rather than panic.
 func TestV3SetTTLGrantRequiresClient(t *testing.T) {
 	b, _ := newTestBackend(map[string]string{"/k": "old"})
-	if err := b.setTTL("/k", "v", 60); err == nil {
+	if err := b.setTTL("/k", "v", 60, 0, 0); err == nil {
 		t.Error("setTTL with positive TTL and nil client should error")
 	}
 }
@@ -992,7 +992,7 @@ func TestV3SetTTLKeepsSharedLease(t *testing.T) {
 		map[string]int64{"/k": 42, "/copy": 42},
 	)
 
-	if err := b.setTTL("/k", "v2", 120); err != nil {
+	if err := b.setTTL("/k", "v2", 120, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(ls.revoked) != 0 {
@@ -1014,7 +1014,7 @@ func TestV3SetTTLClearKeepsSharedLease(t *testing.T) {
 		map[string]int64{"/k": 42, "/copy": 42},
 	)
 
-	if err := b.setTTL("/k", "v2", 0); err != nil {
+	if err := b.setTTL("/k", "v2", 0, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(ls.revoked) != 0 {
@@ -1030,7 +1030,7 @@ func TestV3SetTTLRevokesOrphanedLease(t *testing.T) {
 		map[string]int64{"/k": 42},
 	)
 
-	if err := b.setTTL("/k", "v2", 120); err != nil {
+	if err := b.setTTL("/k", "v2", 120, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(ls.revoked) != 1 || ls.revoked[0] != 42 {
@@ -1047,7 +1047,7 @@ func TestV3SetTTLKeepsLeaseWhenLookupFails(t *testing.T) {
 	)
 	ls.ttlErr = errors.New("etcdserver: request timed out")
 
-	if err := b.setTTL("/k", "v2", 120); err != nil {
+	if err := b.setTTL("/k", "v2", 120, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(ls.revoked) != 0 {
@@ -1063,7 +1063,7 @@ func TestV3SetTTLSkipsExpiredLease(t *testing.T) {
 	)
 	ls.ttl[42] = -1
 
-	if err := b.setTTL("/k", "v2", 120); err != nil {
+	if err := b.setTTL("/k", "v2", 120, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(ls.revoked) != 0 {

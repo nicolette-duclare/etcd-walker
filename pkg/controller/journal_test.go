@@ -131,7 +131,7 @@ func TestJournalUnreproducibleOpsAreComments(t *testing.T) {
 	if err := w.CopyKey("/a", "/c"); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.SetTTL("/a", "v", 60); err != nil {
+	if err := w.SetTTLAt("/a", "v", 60, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -198,7 +198,8 @@ func TestModelAPISurfaceIsJournalled(t *testing.T) {
 	iface := reflect.TypeOf((*modelAPI)(nil)).Elem()
 
 	// ExportForDelete is a promoted read. DelDirAt is a journalled write.
-	const knownMethods = 23
+	// DirSummaryAt (directory details) is a promoted read too.
+	const knownMethods = 25
 	if got := iface.NumMethod(); got != knownMethods {
 		t.Fatalf("modelAPI has %d methods, expected %d — if you added one, decide "+
 			"whether it mutates: mutators must be overridden in journaling (and "+
@@ -224,9 +225,10 @@ func TestModelAPISurfaceIsJournalled(t *testing.T) {
 func TestEveryMutatorIsRecorded(t *testing.T) {
 	calls := map[string]func(w *journaling) error{
 		"Set":        func(w *journaling) error { return w.Set("/k", "v") },
-		"SetTTL":     func(w *journaling) error { return w.SetTTL("/k", "v", 60) },
+		"SetTTLAt":   func(w *journaling) error { return w.SetTTLAt("/k", "v", 60, 0, 0) },
 		"SetKeepTTL": func(w *journaling) error { return w.SetKeepTTL("/k", "v", 0, 0, 0) },
 		"MkDir":      func(w *journaling) error { return w.MkDir("/d") },
+		"Create":     func(w *journaling) error { return w.Create("/n", "v", false) },
 		"Del":        func(w *journaling) error { return w.Del("/k") },
 		"DelDirAt":   func(w *journaling) error { return w.DelDirAt("/d", 7) },
 		"DelDir":     func(w *journaling) error { return w.DelDir("/d") },

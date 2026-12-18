@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -509,19 +510,98 @@ func TestV2ImportUsesCreateInsteadOfReadThenWrite(t *testing.T) {
 type slowKeysAPI struct {
 	*fakeKeysAPI
 	d           time.Duration
+	failKey     string // a Set of this key fails
+	statMu      sync.Mutex
 	maxDeadline time.Duration
+	inFlight    int
+	maxInFlight int
 }
 
 func (f *slowKeysAPI) Set(ctx context.Context, key, value string, opts *clientv2.SetOptions) (*clientv2.Response, error) {
+	f.statMu.Lock()
 	if dl, ok := ctx.Deadline(); ok && time.Until(dl) > f.maxDeadline {
 		f.maxDeadline = time.Until(dl)
 	}
+	f.inFlight++
+	if f.inFlight > f.maxInFlight {
+		f.maxInFlight = f.inFlight
+	}
+	f.statMu.Unlock()
+	defer func() { f.statMu.Lock(); f.inFlight--; f.statMu.Unlock() }()
 	select {
 	case <-time.After(f.d):
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	if key == f.failKey {
+		return nil, fmt.Errorf("injected failure on %s", key)
+	}
 	return f.fakeKeysAPI.Set(ctx, key, value, opts)
+}
+
+// Optimization round: v2 bulk writes keep up to v2Parallel requests in flight
+// instead of one, so a tree copy costs ~n/8 round trips of wall time — same
+// requests, same per-request timeouts.
+func TestV2CopyDirRunsBoundedParallel(t *testing.T) {
+	nodes := clientv2.Nodes{{Key: "/src/sub", Dir: true, TTL: 90, Nodes: clientv2.Nodes{{Key: "/src/sub/x", Value: "x"}}}}
+	for i := 0; i < 40; i++ {
+		nodes = append(nodes, &clientv2.Node{Key: fmt.Sprintf("/src/k%02d", i), Value: "v"})
+	}
+	api := &slowKeysAPI{d: 20 * time.Millisecond, fakeKeysAPI: &fakeKeysAPI{gets: map[string]*clientv2.Response{
+		"/src": {Node: &clientv2.Node{Key: "/src", Dir: true, Nodes: nodes}},
+	}}}
+	b := &v2Backend{api: api, timeout: time.Second}
+	start := time.Now()
+	if err := b.copyDir("/src", "/dst"); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(start)
+	// 43 writes × 20 ms one at a time would be 860 ms.
+	if took > 400*time.Millisecond {
+		t.Errorf("copy of 43 nodes took %s; not running in parallel", took)
+	}
+	if api.maxInFlight > v2Parallel || api.maxInFlight < 2 {
+		t.Errorf("max requests in flight = %d, want 2..%d", api.maxInFlight, v2Parallel)
+	}
+	if len(api.sets) != 43 {
+		t.Errorf("copied %d nodes, want 43", len(api.sets))
+	}
+	// The subdirectory is created explicitly, with its TTL, before its key.
+	dirAt, keyAt := -1, -1
+	for i, s := range api.sets {
+		switch s.key {
+		case "/dst/sub":
+			dirAt = i
+			if s.opts == nil || !s.opts.Dir || s.opts.TTL != 90*time.Second {
+				t.Errorf("subdirectory created without its TTL: %+v", s.opts)
+			}
+		case "/dst/sub/x":
+			keyAt = i
+		}
+	}
+	if dirAt < 0 || keyAt < 0 || dirAt > keyAt {
+		t.Errorf("subdirectory written at %d, its key at %d; the directory must come first", dirAt, keyAt)
+	}
+}
+
+// After a failed write no new one starts, and the error is reported.
+func TestV2ParallelImportStopsAtFirstError(t *testing.T) {
+	items := map[string]string{}
+	for i := 0; i < 200; i++ {
+		items[fmt.Sprintf("/i/k%03d", i)] = "v"
+	}
+	api := &slowKeysAPI{d: 5 * time.Millisecond, failKey: "/i/k000", fakeKeysAPI: &fakeKeysAPI{}}
+	m := &Model{backend: &v2Backend{api: api, timeout: time.Second}}
+	w, _, err := m.Import(items, true)
+	if err == nil || !strings.Contains(err.Error(), "/i/k000") {
+		t.Fatalf("import error = %v, want the injected failure", err)
+	}
+	if w >= 200-v2Parallel {
+		t.Errorf("%d keys written after the failure; scheduling did not stop", w)
+	}
+	if api.maxInFlight > v2Parallel {
+		t.Errorf("max in flight %d > %d", api.maxInFlight, v2Parallel)
+	}
 }
 
 // v2 copies a tree one node per request; the whole copy may take far longer

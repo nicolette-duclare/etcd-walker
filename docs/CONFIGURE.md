@@ -24,7 +24,10 @@ Settings come from three sources, applied in order (later ones win):
    timeout 5 s, undo snapshots **on**, single pane, live refresh off.
 2. **JSON config file** — `/etc/etcd-walker/config.json`, or the path given
    with `-config`. The file is **optional**: if it does not exist the
-   defaults are used silently.
+   defaults are used silently. A file that exists but cannot be read or
+   parsed stops etcd-walker with an error instead — it may be the one that
+   sets `read_only` or `protected_prefixes`, and starting without them would
+   be the unsafe guess.
 3. **Command-line flags** — only flags actually given on the command line
    override the file; omitted flags leave the file's value alone.
 
@@ -177,7 +180,10 @@ etcd-walker \
 
 Credentials are used by both backends — gRPC authentication on v3, HTTP basic
 auth on v2. TLS is **v3 only**: the v2 backend always connects over plain
-HTTP.
+HTTP. With TLS enabled, `-protocol v2` is refused, and `auto` never falls
+back to v2: a failed TLS connection is reported as such rather than retried
+in cleartext (which would also send the credentials unencrypted). Mutual TLS
+needs both `tls_cert_file` and `tls_key_file`; giving only one is an error.
 
 The header shows the cluster's auth state as `Auth: ON`, `Auth: OFF`, or
 `Auth: ?` when the server did not report either way. Missing or wrong
@@ -308,7 +314,10 @@ etcd-walker -host prod-etcd -read-only
 **Protected prefixes** — editable everywhere except the paths that would take
 the cluster down. A write on or under `/registry` asks you to type `registry`
 first, on every write route (create, delete, rename, TTL, save, copy, import,
-restore), including a bulk import that touches one protected key:
+restore), including a bulk import that touches one protected key. Directory
+operations count everything beneath them: deleting, renaming or moving `/`
+or any parent of a protected prefix, or copying a directory onto one, asks
+for the protected prefix's word too:
 
 ```bash
 etcd-walker -host prod-etcd -protect /registry,/vault

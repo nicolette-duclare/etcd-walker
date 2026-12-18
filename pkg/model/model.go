@@ -141,6 +141,31 @@ func (m *Model) DelDirAt(dir string, rev int64) error {
 	return nil
 }
 
+// DirSummary is what the details pane says about a directory.
+type DirSummary struct {
+	// Subdirs and Keys count the directory's direct children. When Complete
+	// is false they only cover the first part of a large subtree, so they
+	// are lower bounds.
+	Subdirs, Keys int
+	// Total is the number of keys anywhere under the directory (v3), or -1
+	// when the backend cannot say cheaply (v2).
+	Total    int64
+	Complete bool
+}
+
+// dirSummarySample bounds how many key names a directory summary transfers.
+// On v3 a directory's children can only be told apart by scanning every key
+// beneath it, and the details pane did exactly that on every cursor move over
+// a directory — all of /registry's key names, each time the cursor passed it
+// (VPS round request audit). A subtree larger than this is summarised by its
+// total key count, which the server reports without sending the keys.
+const dirSummarySample = 1000
+
+// DirSummaryAt summarises the directory dir as of rev (0 = now).
+func (m *Model) DirSummaryAt(dir string, rev int64) (DirSummary, error) {
+	return m.backend.dirSummary(dir, rev, dirSummarySample)
+}
+
 func (m *Model) SearchAt(dir, query string, inValues bool, limit int, rev int64) ([]*Node, bool, error) {
 	return m.backend.search(dir, query, inValues, limit, rev)
 }
@@ -152,7 +177,18 @@ func (m *Model) Revision() (int64, error) { return m.backend.revision() }
 // SetTTL writes key=value with a time-to-live of ttlSeconds. A ttlSeconds <= 0
 // clears any existing expiry (the key becomes permanent).
 func (m *Model) SetTTL(key, value string, ttlSeconds int64) error {
-	return m.backend.setTTL(key, value, ttlSeconds)
+	return m.backend.setTTL(key, value, ttlSeconds, 0, 0)
+}
+
+// SetTTLAt is SetTTL as a compare-and-swap: the write lands only if the key's
+// ModRev is still expectModRev — the revision value was read at — and fails
+// with a *ConflictError otherwise. Without it, a TTL change rewrote a value
+// read before the user confirmed (a protected prefix asks first), reverting
+// whatever anyone wrote in between. leaseID is the key's lease as of that
+// read, so the superseded lease can be reaped without reading the key again.
+// expectModRev 0 behaves exactly like SetTTL.
+func (m *Model) SetTTLAt(key, value string, ttlSeconds, leaseID, expectModRev int64) error {
+	return m.backend.setTTL(key, value, ttlSeconds, leaseID, expectModRev)
 }
 
 // SetKeepTTL writes key=value while preserving the key's existing expiry,
@@ -168,10 +204,23 @@ func (m *Model) SetTTL(key, value string, ttlSeconds int64) error {
 func (m *Model) SetKeepTTL(key, value string, leaseID, ttlSeconds, expectModRev int64) error {
 	return m.backend.setKeep(key, value, leaseID, ttlSeconds, expectModRev)
 }
-func (m *Model) MkDir(directory string) error                 { return m.backend.mkdir(directory) }
-func (m *Model) Del(key string) error                         { return m.backend.del(key) }
-func (m *Model) DelDir(key string) error                      { return m.backend.deldir(key) }
-func (m *Model) RenameDir(oldDir, newDir string) error        { return m.backend.renameDir(oldDir, newDir) }
+func (m *Model) MkDir(directory string) error { return m.backend.mkdir(directory) }
+
+// Create makes a new key (isDir false, with value) or directory at path, and
+// only if nothing is there yet — neither a key nor a directory. The check and
+// the write are one request (a v3 transaction, a v2 create); the UI used to
+// read first and write second, a request more and a window in which a
+// concurrent create was silently overwritten. A taken path is *ExistsError.
+func (m *Model) Create(path, value string, isDir bool) error {
+	return m.backend.create(path, value, isDir)
+}
+func (m *Model) Del(key string) error                  { return m.backend.del(key) }
+func (m *Model) DelDir(key string) error               { return m.backend.deldir(key) }
+func (m *Model) RenameDir(oldDir, newDir string) error { return m.backend.renameDir(oldDir, newDir) }
+
+// RenameKey and CopyKey write only onto a free path (no key, no directory
+// there): a taken target is *ExistsError, checked by the server in the same
+// request as the write.
 func (m *Model) RenameKey(oldKey, newKey string) error        { return m.backend.renameKey(oldKey, newKey) }
 func (m *Model) Export(dir string) (map[string]string, error) { return m.backend.export(dir, 0) }
 
@@ -242,7 +291,9 @@ type backend interface {
 	ls(directory string, rev int64) ([]*Node, error)
 	get(key string, rev int64) (*Node, error)
 	set(key, value string) error
-	setTTL(key, value string, ttlSeconds int64) error
+	// setTTL with expectModRev > 0 is a compare-and-swap on the key's ModRev,
+	// and leaseID the lease it carried then (see Model.SetTTLAt).
+	setTTL(key, value string, ttlSeconds, leaseID, expectModRev int64) error
 	// setKeep writes while preserving the key's expiry; expectModRev > 0 makes
 	// it a compare-and-swap on the key's ModRev (see Model.SetKeepTTL).
 	setKeep(key, value string, leaseID, ttlSeconds, expectModRev int64) error
@@ -250,6 +301,7 @@ type backend interface {
 	// until ctx is cancelled (see Model.Watch).
 	watch(ctx context.Context, dir string) <-chan WatchEvent
 	mkdir(directory string) error
+	create(path, value string, isDir bool) error // fails with *ExistsError
 	del(key string) error
 	deldir(key string) error
 	renameDir(oldDir, newDir string) error
@@ -257,6 +309,8 @@ type backend interface {
 	copyKey(src, dst string) error
 	copyDir(srcDir, dstDir string) error
 	search(dir, query string, inValues bool, limit int, rev int64) ([]*Node, bool, error)
+	// dirSummary reads at most sample key names (see Model.DirSummaryAt).
+	dirSummary(dir string, rev int64, sample int) (DirSummary, error)
 	history(key string, limit int) ([]*Revision, bool, error)
 	authStatus() (enabled bool, known bool, err error)
 	export(dir string, rev int64) (map[string]string, error)
@@ -273,7 +327,14 @@ func NewModel(opts Options) (*Model, error) {
 	if strings.TrimSpace(opts.Username) == "" && strings.TrimSpace(opts.Password) != "" {
 		return nil, fmt.Errorf("auth misconfigured: password is set but username is empty (set --username or username in config)")
 	}
-	switch strings.ToLower(strings.TrimSpace(opts.Protocol)) {
+	proto := strings.ToLower(strings.TrimSpace(opts.Protocol))
+	if opts.TLSEnabled && proto != "v3" && proto != "auto" {
+		// The v2 backend only speaks plain HTTP. Running it with TLS requested
+		// would quietly send the session (and its basic-auth credentials) in
+		// cleartext to an endpoint the user believes is encrypted.
+		return nil, fmt.Errorf("TLS is enabled but protocol %q does not support it: TLS is v3 only (use -protocol v3 or auto, or turn TLS off)", opts.Protocol)
+	}
+	switch proto {
 
 	case "v3":
 		b3, err := newV3Backend(opts)
@@ -289,7 +350,9 @@ func NewModel(opts Options) (*Model, error) {
 
 	case "auto":
 		var v3err error
-		if b3, err := newV3Backend(opts); err == nil {
+		if b3, err := newV3Backend(opts); err != nil {
+			v3err = err
+		} else {
 			perr := b3.probe()
 			v3err = b3.explainTLS(perr)
 			switch {
@@ -303,6 +366,12 @@ func NewModel(opts Options) (*Model, error) {
 				// reconnect loop does not run for the rest of the session.
 				b3.close()
 			}
+		}
+		if opts.TLSEnabled {
+			// No plaintext fallback: v2 has no TLS, so falling back would
+			// downgrade the connection and send any credentials in the clear
+			// to the very endpoint TLS was meant to protect.
+			return nil, fmt.Errorf("auto: v3 over TLS failed at %s:%s and v2 is not tried because it has no TLS: %w", host, port, v3err)
 		}
 		if b2, err := newV2Backend(opts); err == nil {
 			if err := b2.probe(); err == nil {
@@ -529,6 +598,12 @@ func newV3Backend(opts Options) (*v3Backend, error) {
 			tlsCfg.RootCAs = pool
 		}
 
+		if (opts.TLSCertFile == "") != (opts.TLSKeyFile == "") {
+			// Half a client keypair used to be dropped silently, so an
+			// intended mTLS session connected without a certificate and failed
+			// later with a handshake error that never mentioned the missing half.
+			return nil, fmt.Errorf("mutual TLS needs both a client certificate and its key (got cert %q, key %q)", opts.TLSCertFile, opts.TLSKeyFile)
+		}
 		if opts.TLSCertFile != "" && opts.TLSKeyFile != "" {
 			cert, err := tls.LoadX509KeyPair(opts.TLSCertFile, opts.TLSKeyFile)
 			if err != nil {
@@ -745,9 +820,7 @@ func (b *v3Backend) ls(directory string, rev int64) ([]*Node, error) {
 	children := map[string]*childInfo{}
 
 	for _, kv := range resp.Kvs {
-		key := normPath(string(kv.Key))
-		rest := strings.TrimPrefix(key, prefix)
-		rest = strings.TrimLeft(rest, "/")
+		rest := childPath(prefix, kv.Key)
 		if rest == "" {
 			continue
 		}
@@ -797,6 +870,75 @@ func (b *v3Backend) ls(directory string, rev int64) ([]*Node, error) {
 		}
 	}
 	return nodes, nil
+}
+
+// childPath returns key's path below prefix with leading and doubled slashes
+// collapsed, or "" for the prefix itself. The prefix is stripped from the RAW
+// key: normalising first turned a key written as "/d/" into "/d", which no
+// longer carries the prefix "/d/" and was then listed inside /d as a phantom
+// child "d" (VPS round corner case).
+func childPath(prefix string, key []byte) string {
+	k := string(key)
+	if !strings.HasPrefix(k, prefix) {
+		k = normPath(k) // keys under "/" written without the leading slash collapse here
+		if !strings.HasPrefix(k, prefix) {
+			return ""
+		}
+	}
+	rest := strings.TrimLeft(strings.TrimPrefix(k, prefix), "/")
+	for strings.Contains(rest, "//") {
+		rest = strings.ReplaceAll(rest, "//", "/")
+	}
+	return rest
+}
+
+// countChildren tallies the direct children named by the keys under prefix,
+// the same way ls builds a listing level (markers skipped, a name that is both
+// a key and a directory counted as both).
+func countChildren(prefix string, keys [][]byte) (subdirs, files int) {
+	dirs, plain := map[string]bool{}, map[string]bool{}
+	for _, raw := range keys {
+		rest := childPath(prefix, raw)
+		if rest == "" {
+			continue
+		}
+		parts := strings.SplitN(rest, "/", 2)
+		if parts[0] == "" || parts[0] == dirMarker {
+			continue
+		}
+		if len(parts) == 2 {
+			dirs[parts[0]] = true
+		} else {
+			plain[parts[0]] = true
+		}
+	}
+	return len(dirs), len(plain)
+}
+
+func (b *v3Backend) dirSummary(dir string, rev int64, sample int) (DirSummary, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	prefix := withTrail(dir)
+	// One bounded request: the names of the first sample keys, plus the
+	// server's count of every key in the range (Count ignores the limit).
+	resp, err := b.cli.Get(ctx, prefix, atRev(rev, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(int64(sample)))...)
+	if err != nil {
+		return DirSummary{}, err
+	}
+	keys := make([][]byte, 0, len(resp.Kvs))
+	markers := int64(0)
+	for _, kv := range resp.Kvs {
+		keys = append(keys, kv.Key)
+		if strings.HasSuffix(string(kv.Key), "/"+dirMarker) {
+			markers++
+		}
+	}
+	s := DirSummary{Total: resp.Count, Complete: !resp.More && int64(len(resp.Kvs)) >= resp.Count}
+	if s.Complete {
+		s.Total -= markers // markers are bookkeeping, not keys anyone wrote
+	}
+	s.Subdirs, s.Keys = countChildren(prefix, keys)
+	return s, nil
 }
 
 func (b *v3Backend) get(key string, rev int64) (*Node, error) {
@@ -888,26 +1030,25 @@ func (b *v3Backend) set(key, value string) error {
 	return err
 }
 
-func (b *v3Backend) setTTL(key, value string, ttlSeconds int64) error {
+func (b *v3Backend) setTTL(key, value string, ttlSeconds, leaseID, expectModRev int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
 	defer cancel()
 	k := normPath(key)
 
 	// Note the lease currently on the key (if any) so we can revoke it once the
 	// key points at its replacement; otherwise every TTL change would orphan a
-	// lease that keeps ticking on the server.
-	var oldLease clientv3.LeaseID
-	if cur, err := b.cli.Get(ctx, k); err == nil && cur.Count > 0 {
-		oldLease = clientv3.LeaseID(cur.Kvs[0].Lease)
+	// lease that keeps ticking on the server. A conditional write already
+	// knows it from the read it is conditional on.
+	oldLease := clientv3.LeaseID(leaseID)
+	if expectModRev <= 0 {
+		if cur, err := b.cli.Get(ctx, k); err == nil && cur.Count > 0 {
+			oldLease = clientv3.LeaseID(cur.Kvs[0].Lease)
+		}
 	}
 
-	switch {
-	case ttlSeconds <= 0:
-		// Clearing the TTL: a plain Put detaches any previously attached lease.
-		if _, err := b.cli.Put(ctx, k, value); err != nil {
-			return err
-		}
-	default:
+	var opts []clientv3.OpOption
+	var granted clientv3.LeaseID
+	if ttlSeconds > 0 {
 		if b.lessor == nil {
 			return fmt.Errorf("lease operations require a live etcd client")
 		}
@@ -915,7 +1056,35 @@ func (b *v3Backend) setTTL(key, value string, ttlSeconds int64) error {
 		if err != nil {
 			return fmt.Errorf("grant lease: %w", err)
 		}
-		if _, err := b.cli.Put(ctx, k, value, clientv3.WithLease(lease.ID)); err != nil {
+		granted = lease.ID
+		opts = append(opts, clientv3.WithLease(granted))
+	}
+	// ttlSeconds <= 0 clears the TTL: a Put without a lease detaches any.
+	if expectModRev <= 0 {
+		if _, err := b.cli.Put(ctx, k, value, opts...); err != nil {
+			return err
+		}
+	} else {
+		resp, err := b.cli.Txn(ctx).
+			If(clientv3.Compare(clientv3.ModRevision(k), "=", expectModRev)).
+			Then(clientv3.OpPut(k, value, opts...)).
+			Else(clientv3.OpGet(k, clientv3.WithKeysOnly())).
+			Commit()
+		if err == nil && !resp.Succeeded {
+			ce := &ConflictError{Key: k, Expected: expectModRev, Deleted: true}
+			if len(resp.Responses) > 0 {
+				if rr := resp.Responses[0].GetResponseRange(); rr != nil && len(rr.Kvs) > 0 {
+					ce.Deleted, ce.Actual = false, rr.Kvs[0].ModRevision
+				}
+			}
+			err = ce
+		}
+		if err != nil {
+			if granted != 0 {
+				// Nothing points at the new lease: drop it rather than leave
+				// it ticking until it expires.
+				_, _ = b.lessor.Revoke(ctx, granted)
+			}
 			return err
 		}
 	}
@@ -996,6 +1165,24 @@ func (b *v3Backend) setKeep(key, value string, leaseID, _, expectModRev int64) e
 		}
 	}
 	return ce
+}
+
+func (b *v3Backend) create(path, value string, isDir bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	p := normPath(path)
+	put := clientv3.OpPut(p, value)
+	if isDir {
+		put = clientv3.OpPut(p+"/"+dirMarker, "")
+	}
+	resp, err := b.cli.Txn(ctx).If(targetFree(p)...).Then(put).Commit()
+	if err != nil {
+		return err
+	}
+	if !resp.Succeeded {
+		return &ExistsError{Path: p}
+	}
+	return nil
 }
 
 func (b *v3Backend) mkdir(directory string) error {
@@ -1112,8 +1299,24 @@ func (b *v3Backend) copyKey(src, dst string) error {
 	if kv.Lease != 0 {
 		opts = append(opts, clientv3.WithLease(clientv3.LeaseID(kv.Lease)))
 	}
-	_, err = b.cli.Put(ctx, d, string(kv.Value), opts...)
-	return err
+	// Only onto a free path: the server checks it in the same request, so
+	// callers need no read first and a concurrent write there is not lost.
+	txn, err := b.cli.Txn(ctx).If(targetFree(d)...).Then(clientv3.OpPut(d, string(kv.Value), opts...)).Commit()
+	if err != nil {
+		return err
+	}
+	if !txn.Succeeded {
+		return &ExistsError{Path: d}
+	}
+	return nil
+}
+
+// targetFree is the compare that path holds neither a key nor a directory.
+func targetFree(path string) []clientv3.Cmp {
+	return []clientv3.Cmp{
+		clientv3.Compare(clientv3.CreateRevision(path), "=", 0),
+		clientv3.Compare(clientv3.CreateRevision(path+"/"), "=", 0).WithPrefix(),
+	}
 }
 
 func (b *v3Backend) renameKey(oldKey, newKey string) error {
@@ -1140,14 +1343,21 @@ func (b *v3Backend) renameKey(oldKey, newKey string) error {
 	// Write the new key and drop the old one in one transaction, and only if
 	// the old key still holds what was read: no half-done rename (a copy
 	// without the delete) and no write someone made meanwhile lost to it.
+	// The target must be free too, checked in the same request.
 	txn, err := b.cli.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(old), "=", kv.ModRevision)).
+		If(append([]clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(old), "=", kv.ModRevision)}, targetFree(nk)...)...).
 		Then(clientv3.OpPut(nk, string(kv.Value), opts...), clientv3.OpDelete(old)).
+		Else(clientv3.OpGet(nk, clientv3.WithCountOnly()), clientv3.OpGet(nk+"/", clientv3.WithPrefix(), clientv3.WithCountOnly())).
 		Commit()
 	if err != nil {
 		return err
 	}
 	if !txn.Succeeded {
+		for _, r := range txn.Responses {
+			if rr := r.GetResponseRange(); rr != nil && rr.Count > 0 {
+				return &ExistsError{Path: nk}
+			}
+		}
 		return fmt.Errorf("%s changed while it was being renamed; nothing was renamed", old)
 	}
 	return nil
@@ -1582,15 +1792,10 @@ func (b *v2Backend) set(key, value string) error {
 	return err
 }
 
-func (b *v2Backend) setTTL(key, value string, ttlSeconds int64) error {
-	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
-	defer cancel()
-	opts := &clientv2.SetOptions{}
-	if ttlSeconds > 0 {
-		opts.TTL = time.Duration(ttlSeconds) * time.Second
-	}
-	_, err := b.api.Set(ctx, normPath(key), value, opts)
-	return err
+func (b *v2Backend) setTTL(key, value string, ttlSeconds, _, expectModRev int64) error {
+	// v2 has native per-key TTL, so a TTL change is the same conditional
+	// write as a value edit with the new TTL.
+	return b.setKeep(key, value, 0, ttlSeconds, expectModRev)
 }
 
 // setKeep updates the value while keeping the key's expiry by re-applying the
@@ -1627,6 +1832,18 @@ func (b *v2Backend) setKeep(key, value string, _, ttlSeconds, expectModRev int64
 		return &ConflictError{Key: k, Expected: expectModRev, Deleted: true}
 	}
 	return err
+}
+
+func (b *v2Backend) create(path, value string, isDir bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	p := normPath(path)
+	opts := &clientv2.SetOptions{PrevExist: clientv2.PrevNoExist, Dir: isDir}
+	if isDir {
+		value = ""
+	}
+	_, err := b.api.Set(ctx, p, value, opts)
+	return v2Exists(err, p)
 }
 
 func (b *v2Backend) mkdir(directory string) error {
@@ -1687,6 +1904,47 @@ func (b *v2Backend) copyTree(srcDir, dstDir string) error {
 	return b.v2CopyNodes(resp.Node.Nodes, srcDir, dstDir)
 }
 
+// v2Parallel bounds how many v2 requests a bulk operation keeps in flight.
+// v2 has no transactions, so a tree copy or an import is one request per
+// key; issued one after another they cost a round trip each (200 keys over a
+// 140 ms link: 28 s). A handful in flight divides that wall time without
+// changing what is sent.
+const v2Parallel = 8
+
+// runParallel calls fn(0..n-1) with at most v2Parallel calls at once. After
+// the first error no new call starts; that error is returned once the calls
+// already running have finished.
+func runParallel(n int, fn func(i int) error) error {
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		first error
+	)
+	sem := make(chan struct{}, v2Parallel)
+	for i := 0; i < n; i++ {
+		mu.Lock()
+		failed := first != nil
+		mu.Unlock()
+		if failed {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(i int) {
+			defer func() { <-sem; wg.Done() }()
+			if err := fn(i); err != nil {
+				mu.Lock()
+				if first == nil {
+					first = err
+				}
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	return first
+}
+
 // setOne is a single Set under its own per-request timeout.
 func (b *v2Backend) setOne(key, value string, opts *clientv2.SetOptions) error {
 	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
@@ -1728,43 +1986,64 @@ func (b *v2Backend) copyKey(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	// Carry the remaining TTL along so the copy expires with the original.
-	var opts *clientv2.SetOptions
+	// Carry the remaining TTL along so the copy expires with the original,
+	// and only onto a free path (the server's create check, no read first).
+	opts := &clientv2.SetOptions{PrevExist: clientv2.PrevNoExist}
 	if resp.Node.TTL > 0 {
-		opts = &clientv2.SetOptions{TTL: time.Duration(resp.Node.TTL) * time.Second}
+		opts.TTL = time.Duration(resp.Node.TTL) * time.Second
 	}
 	_, err = b.api.Set(ctx, d, resp.Node.Value, opts)
+	return v2Exists(err, d)
+}
+
+// v2Exists maps the server's "already exists" to *ExistsError.
+func v2Exists(err error, path string) error {
+	var e clientv2.Error
+	if errors.As(err, &e) && e.Code == clientv2.ErrorCodeNodeExist {
+		return &ExistsError{Path: path}
+	}
 	return err
 }
 
 // v2CopyNodes recursively copies nodes from oldDir prefix to newDir prefix,
 // re-applying each node's remaining TTL so a rename does not silently make
 // expiring entries permanent.
+//
+// Directories are created first, parents before children and one at a time
+// (an explicit create is what carries a directory's own TTL; a key written
+// first would create its directory implicitly, without one). The keys, the
+// bulk of any tree, then go out v2Parallel at a time.
 func (b *v2Backend) v2CopyNodes(nodes clientv2.Nodes, oldDir, newDir string) error {
-	for _, n := range nodes {
-		newKey := newDir + strings.TrimPrefix(n.Key, oldDir)
-		if n.Dir {
-			opts := &clientv2.SetOptions{Dir: true, PrevExist: clientv2.PrevIgnore}
-			if n.TTL > 0 {
-				opts.TTL = time.Duration(n.TTL) * time.Second
-			}
-			if err := b.setOne(newKey, "", opts); err != nil {
-				return err
-			}
-			if err := b.v2CopyNodes(n.Nodes, oldDir, newDir); err != nil {
-				return err
-			}
-		} else {
-			var opts *clientv2.SetOptions
-			if n.TTL > 0 {
-				opts = &clientv2.SetOptions{TTL: time.Duration(n.TTL) * time.Second}
-			}
-			if err := b.setOne(newKey, n.Value, opts); err != nil {
-				return err
+	var dirs, keys []*clientv2.Node
+	var walk func(clientv2.Nodes)
+	walk = func(ns clientv2.Nodes) {
+		for _, n := range ns {
+			if n.Dir {
+				dirs = append(dirs, n)
+				walk(n.Nodes)
+			} else {
+				keys = append(keys, n)
 			}
 		}
 	}
-	return nil
+	walk(nodes)
+	for _, n := range dirs {
+		opts := &clientv2.SetOptions{Dir: true, PrevExist: clientv2.PrevIgnore}
+		if n.TTL > 0 {
+			opts.TTL = time.Duration(n.TTL) * time.Second
+		}
+		if err := b.setOne(newDir+strings.TrimPrefix(n.Key, oldDir), "", opts); err != nil {
+			return err
+		}
+	}
+	return runParallel(len(keys), func(i int) error {
+		n := keys[i]
+		var opts *clientv2.SetOptions
+		if n.TTL > 0 {
+			opts = &clientv2.SetOptions{TTL: time.Duration(n.TTL) * time.Second}
+		}
+		return b.setOne(newDir+strings.TrimPrefix(n.Key, oldDir), n.Value, opts)
+	})
 }
 
 func (b *v2Backend) renameKey(oldKey, newKey string) error {
@@ -1778,13 +2057,13 @@ func (b *v2Backend) renameKey(oldKey, newKey string) error {
 	if err != nil {
 		return err
 	}
-	// Preserve the key's remaining TTL across the rename.
-	var opts *clientv2.SetOptions
+	// Preserve the key's remaining TTL across the rename; create only.
+	opts := &clientv2.SetOptions{PrevExist: clientv2.PrevNoExist}
 	if resp.Node.TTL > 0 {
-		opts = &clientv2.SetOptions{TTL: time.Duration(resp.Node.TTL) * time.Second}
+		opts.TTL = time.Duration(resp.Node.TTL) * time.Second
 	}
 	if _, err := b.api.Set(ctx, normPath(newKey), resp.Node.Value, opts); err != nil {
-		return err
+		return v2Exists(err, normPath(newKey))
 	}
 	_, err = b.api.Delete(ctx, normPath(oldKey), &clientv2.DeleteOptions{PrevIndex: resp.Node.ModifiedIndex})
 	if err != nil {
@@ -1819,26 +2098,32 @@ func (b *v2Backend) export(dir string, rev int64) (map[string]string, error) {
 // importItems writes one key per request (v2 has no transactions). Without
 // overwrite the existence check rides on the write itself — a create that
 // the server refuses because the node exists — instead of a read first.
+// importItems writes one create (or set) per key, v2Parallel at a time.
 func (b *v2Backend) importItems(items []kvPair, overwrite bool) (written, skipped int, err error) {
-	for _, it := range items {
+	var mu sync.Mutex
+	err = runParallel(len(items), func(i int) error {
+		it := items[i]
 		ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+		defer cancel()
 		var opts *clientv2.SetOptions
 		if !overwrite {
 			opts = &clientv2.SetOptions{PrevExist: clientv2.PrevNoExist}
 		}
 		_, serr := b.api.Set(ctx, it.key, it.value, opts)
-		cancel()
+		mu.Lock()
+		defer mu.Unlock()
 		if serr != nil {
 			var e clientv2.Error
 			if !overwrite && errors.As(serr, &e) && e.Code == clientv2.ErrorCodeNodeExist {
 				skipped++
-				continue
+				return nil
 			}
-			return written, skipped, fmt.Errorf("import %s: %w", it.key, serr)
+			return fmt.Errorf("import %s: %w", it.key, serr)
 		}
 		written++
-	}
-	return written, skipped, nil
+		return nil
+	})
+	return written, skipped, err
 }
 
 func v2collectKeys(nodes clientv2.Nodes, result map[string]string) {
@@ -1901,6 +2186,24 @@ func (b *v2Backend) search(dir, query string, inValues bool, limit int, rev int6
 	}
 	walk(resp.Node.Nodes)
 	return out, truncated, nil
+}
+
+// dirSummary on v2 is one non-recursive listing: v2 has real directories, so
+// counting a level never touches what lies below it.
+func (b *v2Backend) dirSummary(dir string, rev int64, _ int) (DirSummary, error) {
+	nodes, err := b.ls(withTrail(dir), rev)
+	if err != nil {
+		return DirSummary{}, err
+	}
+	s := DirSummary{Total: -1, Complete: true}
+	for _, n := range nodes {
+		if n.IsDir {
+			s.Subdirs++
+		} else {
+			s.Keys++
+		}
+	}
+	return s, nil
 }
 
 // history is v3-only: the v2 store keeps a per-key modifiedIndex but no

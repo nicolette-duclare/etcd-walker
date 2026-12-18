@@ -56,6 +56,14 @@ type fakeModel struct {
 	renameDirCalls []string
 	renameKeyCalls []string
 	delCalls       []string
+	setTTLRevs     [][2]int64 // {leaseID, expectModRev} of every SetTTLAt
+	setTTLErr      error
+	// lsCalls/getCalls count reads, for the request-budget tests: what a
+	// user action costs the cluster is a property worth pinning.
+	lsCalls      int
+	createCalls  int
+	summaryCalls int
+	getCalls     map[string]int
 	// calls records every mutating call as "op arg1 arg2", so a flow test can
 	// assert that a rejected input reached the model not at all.
 	calls []string
@@ -75,8 +83,34 @@ type setKeepCall struct {
 func (f *fakeModel) ProtocolVersion() string { return "v3" }
 func (f *fakeModel) AuthLabel() string       { return "OFF" }
 
+// DirSummaryAt derives the summary from the fake listing, like v2 would.
+func (f *fakeModel) DirSummaryAt(dir string, rev int64) (model.DirSummary, error) {
+	f.summaryCalls++
+	nodes, err := f.LsAt(dir, rev)
+	f.lsCalls-- // counted as a summary, not a listing
+	if err != nil {
+		return model.DirSummary{}, err
+	}
+	s := model.DirSummary{Total: -1, Complete: true}
+	seen := map[string]bool{}
+	for _, n := range nodes {
+		mk := makeMapKey(baseOf(n.Name), n.IsDir)
+		if seen[mk] {
+			continue
+		}
+		seen[mk] = true
+		if n.IsDir {
+			s.Subdirs++
+		} else {
+			s.Keys++
+		}
+	}
+	return s, nil
+}
+
 func (f *fakeModel) LsAt(dir string, rev int64) ([]*model.Node, error) {
 	f.readRevs = append(f.readRevs, rev)
+	f.lsCalls++
 	if rev > 0 {
 		if f.revErr != nil {
 			return nil, f.revErr
@@ -91,6 +125,10 @@ func (f *fakeModel) LsAt(dir string, rev int64) ([]*model.Node, error) {
 
 func (f *fakeModel) GetAt(key string, rev int64) (*model.Node, error) {
 	f.readRevs = append(f.readRevs, rev)
+	if f.getCalls == nil {
+		f.getCalls = map[string]int{}
+	}
+	f.getCalls[key]++
 	if rev > 0 {
 		if f.revErr != nil {
 			return nil, f.revErr
@@ -115,9 +153,10 @@ func (f *fakeModel) Revision() (int64, error) {
 }
 
 func (f *fakeModel) Set(k, v string) error { f.note("set %s %s", k, v); return f.setErr }
-func (f *fakeModel) SetTTL(k, v string, secs int64) error {
+func (f *fakeModel) SetTTLAt(k, v string, secs, lease, rev int64) error {
 	f.note("setttl %s %s %d", k, v, secs)
-	return nil
+	f.setTTLRevs = append(f.setTTLRevs, [2]int64{lease, rev})
+	return f.setTTLErr
 }
 func (f *fakeModel) SetKeepTTL(key, value string, leaseID, ttl, rev int64) error {
 	f.setKeepCalls = append(f.setKeepCalls, setKeepCall{key, value, leaseID, ttl, rev})
@@ -142,6 +181,21 @@ func (f *fakeModel) Watch(ctx context.Context, dir string) <-chan model.WatchEve
 }
 func (f *fakeModel) Ping() error          { return f.pingErr }
 func (f *fakeModel) MkDir(d string) error { f.note("mkdir %s", d); return nil }
+
+// Create is atomic in the real model; the fake refuses a path it has a node
+// for (in gets) and otherwise notes the write the way Set/MkDir do.
+func (f *fakeModel) Create(path, value string, isDir bool) error {
+	f.createCalls++
+	if _, ok := f.gets[path]; ok {
+		return &model.ExistsError{Path: path}
+	}
+	if isDir {
+		f.note("mkdir %s", path)
+		return nil
+	}
+	f.note("set %s %s", path, value)
+	return f.setErr
+}
 func (f *fakeModel) Del(key string) error {
 	f.delCalls = append(f.delCalls, key)
 	return nil
@@ -161,11 +215,23 @@ func (f *fakeModel) RenameDir(o, n string) error {
 	f.renameDirCalls = append(f.renameDirCalls, o+" -> "+n)
 	return nil
 }
+
+// RenameKey / CopyKey refuse a taken target like the real model, which checks
+// it on the server in the write itself.
 func (f *fakeModel) RenameKey(o, n string) error {
+	if _, ok := f.gets[n]; ok {
+		return &model.ExistsError{Path: n}
+	}
 	f.renameKeyCalls = append(f.renameKeyCalls, o+" -> "+n)
 	return nil
 }
-func (f *fakeModel) CopyKey(s1, d string) error { f.note("copykey %s %s", s1, d); return nil }
+func (f *fakeModel) CopyKey(s1, d string) error {
+	if _, ok := f.gets[d]; ok {
+		return &model.ExistsError{Path: d}
+	}
+	f.note("copykey %s %s", s1, d)
+	return nil
+}
 func (f *fakeModel) CopyDir(s1, d string) error { f.note("copydir %s %s", s1, d); return nil }
 func (f *fakeModel) ExportAt(_ string, rev int64) (map[string]string, error) {
 	f.readRevs = append(f.readRevs, rev)

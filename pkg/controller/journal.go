@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v2"
+	"github.com/nexusriot/etcd-walker/pkg/model"
 	"github.com/nexusriot/etcd-walker/pkg/util/clip"
 	"github.com/rivo/tview"
 )
@@ -140,8 +141,8 @@ func (w *journaling) Set(key, value string) error {
 		putScript(key, value))
 }
 
-func (w *journaling) SetTTL(key, value string, ttlSeconds int64) error {
-	return w.apply(func() error { return w.modelAPI.SetTTL(key, value, ttlSeconds) },
+func (w *journaling) SetTTLAt(key, value string, ttlSeconds, leaseID, expectModRev int64) error {
+	return w.apply(func() error { return w.modelAPI.SetTTLAt(key, value, ttlSeconds, leaseID, expectModRev) },
 		fmt.Sprintf("set TTL %s on %s", formatTTL(ttlSeconds), key),
 		fmt.Sprintf("# TTL %ds on %s — etcdctl lease grant %d, then put with --lease=<id>",
 			ttlSeconds, shellQuote(key), ttlSeconds))
@@ -157,6 +158,22 @@ func (w *journaling) SetKeepTTL(key, value string, leaseID, ttlSeconds, expectMo
 	}
 	return w.apply(func() error { return w.modelAPI.SetKeepTTL(key, value, leaseID, ttlSeconds, expectModRev) },
 		summary, script)
+}
+
+// Create is journalled like Set / MkDir. A rehearsal performs no write, so it
+// reads the path itself: dry-run must still refuse what the real run would.
+func (w *journaling) Create(path, value string, isDir bool) error {
+	if err := w.rehearseFreeTarget(path); err != nil {
+		return err
+	}
+	if isDir {
+		return w.apply(func() error { return w.modelAPI.Create(path, value, true) },
+			fmt.Sprintf("mkdir %s", path),
+			fmt.Sprintf("etcdctl put %s ''", shellQuote(strings.TrimSuffix(path, "/")+"/.dir")))
+	}
+	return w.apply(func() error { return w.modelAPI.Create(path, value, false) },
+		fmt.Sprintf("create %s (%d bytes)", path, len(value)),
+		putScript(path, value))
 }
 
 func (w *journaling) MkDir(directory string) error {
@@ -189,7 +206,22 @@ func (w *journaling) RenameDir(oldDir, newDir string) error {
 			shellQuote(oldDir), shellQuote(newDir)))
 }
 
+// rehearseFreeTarget is, under dry-run only, the check the model's
+// create-only writes (Create, CopyKey, RenameKey) make on the server: the
+// rehearsal performs no write, so it reads the target instead.
+func (w *journaling) rehearseFreeTarget(path string) error {
+	if w.dryRun {
+		if nd, err := w.modelAPI.GetAt(path, 0); err == nil && nd != nil {
+			return &model.ExistsError{Path: path}
+		}
+	}
+	return nil
+}
+
 func (w *journaling) RenameKey(oldKey, newKey string) error {
+	if err := w.rehearseFreeTarget(newKey); err != nil {
+		return err
+	}
 	return w.apply(func() error { return w.modelAPI.RenameKey(oldKey, newKey) },
 		fmt.Sprintf("rename %s -> %s", oldKey, newKey),
 		fmt.Sprintf("# rename %s -> %s (put the value at the new key, then del the old)",
@@ -197,6 +229,9 @@ func (w *journaling) RenameKey(oldKey, newKey string) error {
 }
 
 func (w *journaling) CopyKey(src, dst string) error {
+	if err := w.rehearseFreeTarget(dst); err != nil {
+		return err
+	}
 	return w.apply(func() error { return w.modelAPI.CopyKey(src, dst) },
 		fmt.Sprintf("copy %s -> %s", src, dst),
 		fmt.Sprintf("# copy %s -> %s (put the source's value at the target)",
@@ -326,6 +361,6 @@ func (c *Controller) writeJournal(filename string) {
 // It is the contract TestModelAPISurfaceIsJournalled checks against, so adding
 // a method to modelAPI forces a deliberate decision about journalling it.
 var mutatingModelMethods = []string{
-	"Set", "SetTTL", "SetKeepTTL", "MkDir", "Del", "DelDir", "DelDirAt",
-	"RenameDir", "RenameKey", "CopyKey", "CopyDir", "Import",
+	"Set", "SetTTLAt", "SetKeepTTL", "MkDir", "Del", "DelDir", "DelDirAt",
+	"RenameDir", "RenameKey", "CopyKey", "CopyDir", "Import", "Create",
 }

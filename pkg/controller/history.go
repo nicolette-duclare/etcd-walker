@@ -251,10 +251,7 @@ func (c *Controller) restoreRevision(nd *model.Node, r *model.Revision) {
 			c.error("Restore failed", err, false)
 			return
 		}
-		ordered := c.updateList()
-		target := displayName(baseOf(nd.Name), false)
-		c.selectRow(target, ordered)
-		c.fillDetails(makeMapKey(baseOf(nd.Name), false))
+		c.relistAndSelect(displayName(baseOf(nd.Name), false))
 		c.info(c.writeHeader("Restored"), fmt.Sprintf("%s reverted to rev %d value", nd.Name, r.Rev))
 	}})
 }

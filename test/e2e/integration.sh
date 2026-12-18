@@ -7,6 +7,8 @@
 #   make test-integration            # this script, when no endpoint is given
 #   test/e2e/integration.sh -run 'Budget|Corner'   # extra `go test` flags
 #   EW_KEEP=1 test/e2e/integration.sh              # leave the clusters up
+#   EW_TEST_BINS=dir test/e2e/integration.sh       # no Go on this host: run the
+#       test binaries prebuilt into dir (`make integration-bins`), e.g. on a VPS
 #
 # Two passes:
 #   1. default limits — etcd-v3 (also its /metrics for the RPC budgets),
@@ -23,7 +25,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$HERE"
 
-for tool in docker go python3; do
+GO_TOOL=go
+[ -n "${EW_TEST_BINS:-}" ] && GO_TOOL=
+for tool in docker $GO_TOOL python3; do
   command -v "$tool" >/dev/null || { echo "integration: $tool is required" >&2; exit 2; }
 done
 docker compose version >/dev/null 2>&1 || { echo "integration: docker compose v2 is required" >&2; exit 2; }
@@ -80,6 +84,28 @@ actl user add one --new-user-password=onepw
 actl user grant-role one onekey
 actl auth enable
 
+# gotest PKGS... -- FLAGS: `go test`, or the prebuilt binaries in EW_TEST_BINS
+# (one per package, named <pkg>.test) run from their package directories.
+gotest() {
+  local pkgs=() flags=()
+  while [ $# -gt 0 ] && [ "$1" != "--" ]; do pkgs+=("$1"); shift; done
+  [ "${1:-}" = "--" ] && shift
+  flags=("$@")
+  if [ -z "${EW_TEST_BINS:-}" ]; then
+    go test "${pkgs[@]}" -tags=integration -count=1 -timeout 20m "${flags[@]}"
+    return
+  fi
+  local rc=0 bin pkg
+  for bin in "$EW_TEST_BINS"/*.test; do
+    pkg="$(basename "$bin" .test)"
+    if [ "${pkgs[*]}" != "./..." ] && [[ " ${pkgs[*]} " != *" ./pkg/$pkg "* ]]; then continue; fi
+    echo "--- $pkg"
+    (cd "$EW_TEST_BINS" && "$bin" -test.count=1 -test.timeout 20m \
+      $(printf '%s\n' "${flags[@]}" | sed -e 's/^-run$/-test.run/' -e 's/^-skip$/-test.skip/' -e 's/^-v$/-test.v/')) || rc=1
+  done
+  return $rc
+}
+
 cd "$ROOT"
 echo "integration: pass 1 — default limits"
 ETCD_WALKER_TEST_ENDPOINT="127.0.0.1:$EW_V3_PORT" \
@@ -87,8 +113,8 @@ ETCD_WALKER_TEST_V2_ENDPOINT="127.0.0.1:$EW_V2_PORT" \
 ETCD_WALKER_TEST_SCOPED_ENDPOINT="127.0.0.1:$EW_AUTH_PORT" \
 ETCD_WALKER_TEST_SCOPED_USER=appuser ETCD_WALKER_TEST_SCOPED_PASSWORD=apppw \
 ETCD_WALKER_TEST_ONEKEY_USER=one ETCD_WALKER_TEST_ONEKEY_PASSWORD=onepw \
-  go test ./... -tags=integration -run Integration -count=1 -timeout 20m "$@"
+  gotest ./... -- -run Integration "$@"
 
 echo "integration: pass 2 — etcd-limits (16 ops / 64 KiB per request)"
 ETCD_WALKER_TEST_ENDPOINT="127.0.0.1:$EW_LIMITS_PORT" \
-  go test ./pkg/model -tags=integration -run Integration -skip RPCBudget -count=1 -timeout 20m "$@"
+  gotest ./pkg/model -- -run Integration -skip RPCBudget "$@"

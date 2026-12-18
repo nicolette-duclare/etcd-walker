@@ -152,14 +152,42 @@ func TestLaterRenderingOvertakesDeferredRefresh(t *testing.T) {
 	}
 }
 
-// Directories cost no read, so they are always drawn at once, burst or not.
-func TestBurstOverDirectoryDrawsItAtOnce(t *testing.T) {
-	c, _, _ := burstController(t)
-	c.currentNodes["d|dir"] = &Node{node: &model.Node{Name: "/d", IsDir: true}}
-	c.lastFocus = time.Now()
-	c.onFocus("d|dir")
-	if d := c.view.Details.GetText(true); !strings.Contains(d, "Directory") || strings.Contains(d, "refreshing") {
-		t.Errorf("directory details during a burst:\n%s", d)
+// VPS round request audit: directories DO cost a read (their child summary),
+// so a burst over them is coalesced like one over keys: a placeholder while
+// the cursor moves, and a single summary once it rests.
+func TestBurstOverDirectoriesIsCoalesced(t *testing.T) {
+	fm := &fakeModel{nodes: map[string][]*model.Node{}, gets: map[string]*model.Node{}}
+	for i := 0; i < 20; i++ {
+		d := fmt.Sprintf("/d%02d", i)
+		fm.nodes["/"] = append(fm.nodes["/"], &model.Node{Name: d, IsDir: true})
+		fm.nodes[d+"/"] = []*model.Node{{Name: d + "/x"}}
+	}
+	c := newTestController(fm)
+	q := make(chan func(), 16)
+	c.queue = func(f func()) { q <- f }
+	c.updateList()
+	fm.summaryCalls = 0
+	c.lastFocus = time.Time{}
+	for i := 1; i <= 20; i++ {
+		moveTo(c, i)
+	}
+	if fm.summaryCalls != 1 {
+		t.Fatalf("burst over 20 directories made %d summary reads, want 1 (the first)", fm.summaryCalls)
+	}
+	if d := c.view.Details.GetText(true); !strings.Contains(d, "Type: Directory") || !strings.Contains(d, "refreshing") {
+		t.Errorf("placeholder during the burst:\n%s", d)
+	}
+	select {
+	case f := <-q:
+		f()
+	case <-time.After(2 * focusBurstWindow):
+		t.Fatal("no trailing refresh was scheduled")
+	}
+	if fm.summaryCalls != 2 {
+		t.Errorf("summary reads after the burst = %d, want 2", fm.summaryCalls)
+	}
+	if d := c.view.Details.GetText(true); !strings.Contains(d, "Full path: /d19") || !strings.Contains(d, "Children: 1") {
+		t.Errorf("resting details:\n%s", d)
 	}
 }
 

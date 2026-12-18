@@ -39,11 +39,16 @@ type modelAPI interface {
 	// resolve what the user types into the revision picker.
 	Revision() (int64, error)
 	Set(key, value string) error
-	SetTTL(key, value string, ttlSeconds int64) error
+	// SetTTLAt rewrites key with a new TTL as a compare-and-swap against
+	// expectModRev (see model.SetTTLAt); leaseID is the key's lease as read.
+	SetTTLAt(key, value string, ttlSeconds, leaseID, expectModRev int64) error
 	// SetKeepTTL's expectModRev > 0 makes the save a compare-and-swap: it
 	// fails with a *model.ConflictError if the key moved on since (N-1).
 	SetKeepTTL(key, value string, leaseID, ttlSeconds, expectModRev int64) error
 	MkDir(directory string) error
+	// Create makes a key or directory only where nothing is yet, in one
+	// request; a taken path is *model.ExistsError.
+	Create(path, value string, isDir bool) error
 	Del(key string) error
 	DelDir(key string) error
 	DelDirAt(key string, rev int64) error
@@ -53,6 +58,9 @@ type modelAPI interface {
 	CopyKey(src, dst string) error
 	CopyDir(srcDir, dstDir string) error
 	SearchAt(dir, query string, inValues bool, limit int, rev int64) ([]*model.Node, bool, error)
+	// DirSummaryAt counts a directory's children for the details pane with a
+	// bounded read (never the whole subtree).
+	DirSummaryAt(dir string, rev int64) (model.DirSummary, error)
 	History(key string, limit int) ([]*model.Revision, bool, error)
 	ExportAt(dir string, rev int64) (map[string]string, error)
 	Import(items map[string]string, overwrite bool) (written, skipped int, err error)
@@ -99,6 +107,29 @@ func (p Policy) protects(path string) (string, bool) {
 	return "", false
 }
 
+// protectsTree reports the protected prefix touched by an operation on the
+// whole subtree at dir. That is any prefix covering dir (as protects), and
+// also any prefix lying *beneath* dir: deleting, renaming or copying onto
+// /registry rewrites /registry/pods along with it, even though "/registry"
+// itself is not under "/registry/pods". Checking dir alone let a recursive
+// operation on an ancestor walk straight past the protection (review finding).
+func (p Policy) protectsTree(dir string) (string, bool) {
+	if pfx, ok := p.protects(dir); ok {
+		return pfx, true
+	}
+	root := normAbs(dir)
+	for _, raw := range p.ProtectedPrefixes {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		pfx := normAbs(strings.TrimSpace(raw))
+		if root == "/" || strings.HasPrefix(pfx, root+"/") {
+			return pfx, true
+		}
+	}
+	return "", false
+}
+
 // guard describes one policy-gated mutation.
 type guard struct {
 	// action names the operation for the refusal/confirmation text ("delete").
@@ -106,6 +137,10 @@ type guard struct {
 	// paths are everything the operation writes to; the whole operation is
 	// gated if any of them is protected.
 	paths []string
+	// trees are directories whose whole subtree the operation writes to or
+	// removes (recursive delete, directory rename/move/copy). Unlike paths,
+	// a protected prefix *below* one of them gates the operation too.
+	trees []string
 	// confirmWord, when set, demands a typed confirmation even for unprotected
 	// paths — recursive deletes use it. A protected path supersedes it so the
 	// user is never asked to type two different words for one action.
@@ -223,8 +258,10 @@ func (c *Controller) settleDetails() {
 func (c *Controller) onFocus(mapKey string) {
 	now := time.Now()
 	val, ok := c.currentNodes[mapKey]
-	if !ok || val.node.IsDir || c.queue == nil || now.Sub(c.lastFocus) >= focusBurstWindow {
-		c.fillDetails(mapKey) // directories: no value to fetch, drawn at once
+	// Directories are coalesced too: their details cost a (bounded) read of
+	// the subtree, so a held arrow key over many of them used to read each.
+	if !ok || c.queue == nil || now.Sub(c.lastFocus) >= focusBurstWindow {
+		c.fillDetails(mapKey)
 		c.lastFocus = time.Now()
 		return
 	}
@@ -232,8 +269,12 @@ func (c *Controller) onFocus(mapKey string) {
 	gen := c.detailsGen
 	c.detailsPending = true
 	c.view.Details.Clear()
+	kind := "Key"
+	if val.node.IsDir {
+		kind = "Directory"
+	}
 	fmt.Fprintf(c.view.Details, "[::b]Path info[::-]\n")
-	fmt.Fprintf(c.view.Details, "  [green]Type:[-] Key\n")
+	fmt.Fprintf(c.view.Details, "  [green]Type:[-] %s\n", kind)
 	fmt.Fprintf(c.view.Details, "  [green]Full path:[-] %s\n\n", tview.Escape(val.node.Name))
 	fmt.Fprintf(c.view.Details, "[gray]refreshing…[-]\n")
 	c.lastFocus = time.Now()
@@ -708,7 +749,29 @@ func (c *Controller) listTitle() string {
 	return "[ [::b]" + tview.Escape(c.currentDir) + "[::-] ]"
 }
 
-func (c *Controller) fillDetails(mapKey string) {
+// relistAndSelect re-reads the active pane after a write and puts the cursor on
+// target (a display name; "" keeps the cursor where the rebuild leaves it),
+// then draws the details exactly once. Rebuilding the list moves the cursor,
+// and each move used to refresh the details on its own — so the explicit
+// refresh most writes then made read the same key a second time (VPS round
+// request audit: edit, TTL and restore each cost one redundant read).
+func (c *Controller) relistAndSelect(target string) []string {
+	c.quietDetails = true
+	ordered := c.updateList()
+	if target != "" {
+		c.selectRow(target, ordered)
+	}
+	c.quietDetails = false
+	c.fillDetails(currentMapKeyOf(c.view.List))
+	return ordered
+}
+
+func (c *Controller) fillDetails(mapKey string) { c.fillDetailsKnown(mapKey, nil) }
+
+// fillDetailsKnown draws the details of mapKey. known, when it is the focused
+// key as the caller has just read it (at this pane's revision), is shown
+// instead of reading the key again — a jump has already fetched its target.
+func (c *Controller) fillDetailsKnown(mapKey string, known *model.Node) {
 	c.detailsGen++ // overtakes any deferred refresh still pending (onFocus)
 	c.detailsPending = false
 	c.view.Details.Clear()
@@ -727,7 +790,13 @@ func (c *Controller) fillDetails(mapKey string) {
 	// live is what made B-7 destructive.
 	if !n.IsDir {
 		refreshErr := error(nil)
-		fresh, err := c.paneGet(n.Name)
+		var fresh *model.Node
+		var err error
+		if known != nil && !known.IsDir && normAbs(known.Name) == normAbs(n.Name) {
+			fresh = known
+		} else {
+			fresh, err = c.paneGet(n.Name)
+		}
 		switch {
 		case err != nil:
 			refreshErr = err
@@ -808,37 +877,28 @@ func (c *Controller) fillDetails(mapKey string) {
 			dirPath = dirPath + "/"
 		}
 
-		list, err := c.paneLs(dirPath)
+		// A bounded summary, not a listing: on v3 listing a directory reads
+		// every key name beneath it, and this runs on every cursor move.
+		sum, err := c.model.DirSummaryAt(dirPath, c.rev)
 		if err != nil {
 			fmt.Fprintf(c.view.Details, "\n[::b]Directory info[::-]\n")
-			fmt.Fprintf(c.view.Details, "  [red]Failed to list children:[-] %s\n", err.Error())
+			fmt.Fprintf(c.view.Details, "  [red]Failed to list children:[-] %s\n", tview.Escape(err.Error()))
 			return
 		}
 
-		subdirs := 0
-		keys := 0
-		seen := make(map[string]struct{}, len(list))
-		for _, ch := range list {
-			if ch == nil {
-				continue
-			}
-			b := baseOf(ch.Name)
-			mk := makeMapKey(b, ch.IsDir)
-			if _, ok := seen[mk]; ok {
-				continue
-			}
-			seen[mk] = struct{}{}
-			if ch.IsDir {
-				subdirs++
-			} else {
-				keys++
-			}
-		}
-
 		fmt.Fprintf(c.view.Details, "\n[::b]Directory info[::-]\n")
-		fmt.Fprintf(c.view.Details, "  [green]Children:[-] %d\n", subdirs+keys)
-		fmt.Fprintf(c.view.Details, "  [green]Subdirs:[-] %d\n", subdirs)
-		fmt.Fprintf(c.view.Details, "  [green]Keys:[-] %d\n", keys)
+		if sum.Complete {
+			fmt.Fprintf(c.view.Details, "  [green]Children:[-] %d\n", sum.Subdirs+sum.Keys)
+			fmt.Fprintf(c.view.Details, "  [green]Subdirs:[-] %d\n", sum.Subdirs)
+			fmt.Fprintf(c.view.Details, "  [green]Keys:[-] %d\n", sum.Keys)
+		} else {
+			fmt.Fprintf(c.view.Details, "  [green]Children:[-] at least %d (large — not all counted)\n", sum.Subdirs+sum.Keys)
+			fmt.Fprintf(c.view.Details, "  [green]Subdirs:[-] ≥ %d\n", sum.Subdirs)
+			fmt.Fprintf(c.view.Details, "  [green]Keys:[-] ≥ %d\n", sum.Keys)
+		}
+		if sum.Total >= 0 {
+			fmt.Fprintf(c.view.Details, "  [green]Keys in subtree:[-] %d\n", sum.Total)
+		}
 	}
 
 }
@@ -883,13 +943,24 @@ func (c *Controller) guarded(g guard) {
 		c.refuseAtRevision(g.action)
 		return
 	}
-	for _, p := range g.paths {
-		if prefix, ok := c.policy.protects(p); ok {
-			c.confirmTyped(
-				fmt.Sprintf("%s is protected — type %s to %s (Esc cancels)", prefix, baseOf(prefix), g.action),
-				baseOf(prefix), g.do, g.onCancel)
-			return
+	protectedBy := func() (string, bool) {
+		for _, p := range g.paths {
+			if prefix, ok := c.policy.protects(p); ok {
+				return prefix, true
+			}
 		}
+		for _, t := range g.trees {
+			if prefix, ok := c.policy.protectsTree(t); ok {
+				return prefix, true
+			}
+		}
+		return "", false
+	}
+	if prefix, ok := protectedBy(); ok {
+		c.confirmTyped(
+			fmt.Sprintf("%s is protected — type %s to %s (Esc cancels)", prefix, baseOf(prefix), g.action),
+			baseOf(prefix), g.do, g.onCancel)
+		return
 	}
 	if g.confirmWord != "" {
 		c.confirmTyped(
@@ -1230,10 +1301,17 @@ func (c *Controller) Run() error {
 		return c.view.App.Run()
 	}
 
-	// Normal flow. Both panes get the handler, but only the active one may
-	// draw the details: rebuilding the parked pane's list also fires its
-	// changed func, and filling details from it would describe a node that is
-	// not under the cursor.
+	c.start()
+	return c.view.App.Run()
+}
+
+// start wires the panes and shows the first listing: everything Run does
+// before handing control to the event loop (tests drive it without one).
+func (c *Controller) start() {
+	// Both panes get the handler, but only the active one may draw the
+	// details: rebuilding the parked pane's list also fires its changed func,
+	// and filling details from it would describe a node that is not under
+	// the cursor.
 	for i, l := range c.view.Lists {
 		if l == nil {
 			continue
@@ -1248,7 +1326,6 @@ func (c *Controller) Run() error {
 	}
 	c.updateList()
 	c.setInput()
-	return c.view.App.Run()
 }
 
 func (c *Controller) search() *tcell.EventKey {
@@ -1348,7 +1425,7 @@ func (c *Controller) delete() *tcell.EventKey {
 	if val.node.IsDir {
 		c.guarded(guard{
 			action:      fmt.Sprintf("delete %s and everything under it", val.node.Name),
-			paths:       []string{val.node.Name},
+			trees:       []string{val.node.Name},
 			confirmWord: baseOf(val.node.Name),
 			do:          doDelete,
 		})
@@ -1388,17 +1465,13 @@ func (c *Controller) create() *tcell.EventKey {
 		log.Debugf("Creating Node: name: %s, isDir: %t, value: %s", node, isDir, value)
 		full := normAbs(c.currentDir + node)
 		c.guarded(guard{action: "create", paths: []string{full}, do: func() {
-			// Refuse to overwrite an existing key or directory silently — the
-			// same guard rename applies.
-			if nd, gerr := c.model.GetAt(full, 0); gerr == nil && nd != nil {
+			// Refuse to overwrite an existing key or directory — checked by
+			// the server in the same request as the write (no read first,
+			// no window for a concurrent create to be clobbered).
+			err := c.model.Create(full, value, isDir)
+			if _, taken := model.AsExists(err); taken {
 				c.error("Target exists", fmt.Errorf("%q already exists; choose a different name", full), false)
 				return
-			}
-			var err error
-			if !isDir {
-				err = c.model.Set(full, value)
-			} else {
-				err = c.model.MkDir(full)
 			}
 			if err != nil {
 				c.error("Error creating node", err, false)
@@ -1409,12 +1482,11 @@ func (c *Controller) create() *tcell.EventKey {
 				nd := &model.Node{Name: full, IsDir: isDir, Value: value}
 				c.injectWritten(nd)
 			}
-			ordered := c.updateList()
 			target := node
 			if isDir {
 				target = node + "/"
 			}
-			c.selectRow(target, ordered)
+			c.relistAndSelect(target)
 		}})
 	})
 	createForm.AddButton("Quit", func() {
@@ -1460,11 +1532,20 @@ func (c *Controller) rename() *tcell.EventKey {
 		}
 		// A rename both removes the old path and writes the new one, so either
 		// side being protected gates the whole operation.
-		c.guarded(guard{action: "rename", paths: []string{oldPath, newPath}, do: func() {
-			// Refuse to overwrite an existing key or directory silently.
-			if nd, err := c.model.GetAt(newPath, 0); err == nil && nd != nil {
-				c.error("Target exists", fmt.Errorf("%q already exists; choose a different name", newPath), false)
-				return
+		g := guard{action: "rename", paths: []string{oldPath, newPath}}
+		if val.node.IsDir {
+			g = guard{action: "rename", trees: []string{oldPath, newPath}}
+		}
+		g.do = func() {
+			// Refuse to overwrite an existing key or directory silently. A
+			// key rename checks the target on the server in its own request
+			// (ExistsError below); a directory rename spans several
+			// transactions, so it reads first.
+			if val.node.IsDir {
+				if nd, err := c.model.GetAt(newPath, 0); err == nil && nd != nil {
+					c.error("Target exists", fmt.Errorf("%q already exists; choose a different name", newPath), false)
+					return
+				}
 			}
 			var err error
 			if val.node.IsDir {
@@ -1474,6 +1555,10 @@ func (c *Controller) rename() *tcell.EventKey {
 				log.Debugf("Renaming key: %s -> %s", oldPath, newPath)
 				err = c.model.RenameKey(oldPath, newPath)
 			}
+			if _, taken := model.AsExists(err); taken {
+				c.error("Target exists", fmt.Errorf("%q already exists; choose a different name", newPath), false)
+				return
+			}
 			if err != nil {
 				c.error("Failed to rename", err, false)
 				return
@@ -1482,13 +1567,13 @@ func (c *Controller) rename() *tcell.EventKey {
 			if strings.HasPrefix(curBase, "_") || strings.HasPrefix(newName, "_") {
 				c.reinjectWritten(oldPath, newPath, val.node.IsDir, val.node.ClusterId, val.node.Value)
 			}
-			ordered := c.updateList()
 			target := newName
 			if val.node.IsDir {
 				target = newName + "/"
 			}
-			c.selectRow(target, ordered)
-		}})
+			c.relistAndSelect(target)
+		}
+		c.guarded(g)
 	})
 	renameForm.AddButton("Cancel", func() {
 		c.view.Pages.RemovePage("modal")
@@ -1550,7 +1635,18 @@ func (c *Controller) setTTL() *tcell.EventKey {
 		}
 		val.node = fresh
 		c.guarded(guard{action: "set TTL", paths: []string{val.node.Name}, do: func() {
-			if err := c.model.SetTTL(val.node.Name, val.node.Value, secs); err != nil {
+			// Conditional on the read above: the write carries that value,
+			// so a write someone made since — while a protected-prefix
+			// confirmation was open, say — must not be silently reverted.
+			err := c.model.SetTTLAt(fresh.Name, fresh.Value, secs, fresh.LeaseID, fresh.ModRev)
+			if ce, ok := model.AsConflict(err); ok {
+				// Show what the key holds now, cursor still on it, so a retry
+				// is one Ctrl+T away; then explain on top.
+				c.relistAndSelect(displayName(baseOf(fresh.Name), false))
+				c.error("TTL not set", fmt.Errorf("%v.\nNothing was written; press Ctrl+T again to set the TTL on the current value", ce), false)
+				return
+			}
+			if err != nil {
 				c.error("Failed to set TTL", err, false)
 				return
 			}
@@ -1558,10 +1654,7 @@ func (c *Controller) setTTL() *tcell.EventKey {
 				nd := &model.Node{Name: val.node.Name, IsDir: false, Value: val.node.Value, ClusterId: val.node.ClusterId, TTL: secs}
 				c.injectWritten(nd)
 			}
-			ordered := c.updateList()
-			target := displayName(baseOf(val.node.Name), false)
-			c.selectRow(target, ordered)
-			c.fillDetails(mapKey)
+			c.relistAndSelect(displayName(baseOf(val.node.Name), false))
 		}})
 	})
 	form.AddButton("Cancel", func() {
@@ -1699,9 +1792,7 @@ func (c *Controller) saveValue(val *Node, base *model.Node, value string) {
 		nd := &model.Node{Name: base.Name, IsDir: false, Value: value, ClusterId: base.ClusterId, TTL: base.TTL, LeaseID: base.LeaseID}
 		c.injectWritten(nd)
 	}
-	ordered := c.updateList()
-	c.selectRow(displayName(baseOf(base.Name), false), ordered)
-	c.fillDetails(currentMapKeyOf(c.view.List))
+	c.relistAndSelect(displayName(baseOf(base.Name), false))
 }
 
 // resolveConflict is shown when a save was refused because the key changed
@@ -1753,11 +1844,33 @@ func (c *Controller) conflictChoice(val *Node, base *model.Node, mine string, ce
 		nb.ModRev = ce.Actual
 		c.saveValue(val, &nb, mine)
 	case "recreate":
-		// The key is gone, so there is no revision to compare against.
-		// Its old lease may be gone too; recreate it permanent.
-		fresh := *base
-		fresh.ModRev, fresh.LeaseID, fresh.TTL = 0, 0, 0
-		c.saveValue(val, &fresh, mine)
+		// The key is gone, so there is no revision to compare against — but
+		// "gone" is the condition: a create-only write, so a key someone
+		// else recreated while this dialog was open is not overwritten
+		// unseen (it used to be a plain put). Its old lease may be gone
+		// too; recreate it permanent.
+		err := c.model.Create(base.Name, mine, false)
+		if _, taken := model.AsExists(err); taken {
+			cur, gerr := c.model.GetAt(base.Name, 0)
+			if gerr == nil && cur != nil && !cur.IsDir {
+				c.resolveConflict(val, base, mine, &model.ConflictError{Key: base.Name, Expected: ce.Expected, Actual: cur.ModRev})
+				return
+			}
+			c.errorThen("Not recreated — your text is kept", fmt.Errorf("%s is taken again (now a directory?)", base.Name), func() {
+				c.openValueEditor(val, base, mine)
+			})
+			return
+		}
+		if err != nil {
+			c.errorThen("Failed to recreate — your text is kept", err, func() {
+				c.openValueEditor(val, base, mine)
+			})
+			return
+		}
+		if strings.HasPrefix(baseOf(base.Name), "_") {
+			c.injectWritten(&model.Node{Name: base.Name, Value: mine, ClusterId: base.ClusterId})
+		}
+		c.relistAndSelect(displayName(baseOf(base.Name), false))
 	case "reload":
 		cur, err := c.model.GetAt(base.Name, 0)
 		if err != nil || cur == nil || cur.IsDir {
@@ -2270,18 +2383,22 @@ func (c *Controller) navigateTo(nd *model.Node) {
 		parent += "/"
 	}
 	c.currentDir = parent
+	// Rebuild quietly and draw the details once, from the node the caller
+	// just read: a jump used to cost its own read plus two more of the same
+	// key (one per cursor move, one explicit).
+	c.quietDetails = true
 	ordered := c.updateList()
-
 	base := baseOf(nd.Name)
 	for i, v := range ordered {
 		if v == base {
 			c.view.List.SetCurrentItem(i + 1) // +1 for [..]
-			idx := c.view.List.GetCurrentItem()
-			_, mk := c.view.List.GetItemText(idx)
-			c.fillDetails(mk)
+			c.quietDetails = false
+			c.fillDetailsKnown(currentMapKeyOf(c.view.List), nd)
 			return
 		}
 	}
+	c.quietDetails = false
+	c.fillDetails(currentMapKeyOf(c.view.List))
 	c.error("Not found", fmt.Errorf("%s", nd.Name), false)
 }
 
@@ -2384,16 +2501,26 @@ func (c *Controller) duplicate() *tcell.EventKey {
 		}
 		// Only the destination is written; reading from a protected prefix is
 		// harmless, so the source does not gate the copy.
-		c.guarded(guard{action: "copy", paths: []string{dst}, do: func() {
-			if nd, gerr := c.model.GetAt(dst, 0); gerr == nil && nd != nil {
-				c.error("Target exists", fmt.Errorf("%q already exists; choose a different name", dst), false)
-				return
+		g := guard{action: "copy", paths: []string{dst}}
+		if val.node.IsDir {
+			g = guard{action: "copy", trees: []string{dst}}
+		}
+		g.do = func() {
+			if val.node.IsDir { // a key copy checks the target in its own request
+				if nd, gerr := c.model.GetAt(dst, 0); gerr == nil && nd != nil {
+					c.error("Target exists", fmt.Errorf("%q already exists; choose a different name", dst), false)
+					return
+				}
 			}
 			var err error
 			if val.node.IsDir {
 				err = c.model.CopyDir(src, dst)
 			} else {
 				err = c.model.CopyKey(src, dst)
+			}
+			if _, taken := model.AsExists(err); taken {
+				c.error("Target exists", fmt.Errorf("%q already exists; choose a different name", dst), false)
+				return
 			}
 			if err != nil {
 				c.error("Failed to copy", err, false)
@@ -2402,14 +2529,14 @@ func (c *Controller) duplicate() *tcell.EventKey {
 			if strings.HasPrefix(baseOf(dst), "_") {
 				c.injectWritten(&model.Node{Name: dst, IsDir: val.node.IsDir, Value: val.node.Value, ClusterId: val.node.ClusterId})
 			}
-			ordered := c.updateList()
 			if parentOf(dst) == normAbs(c.currentDir) {
-				target := displayName(baseOf(dst), val.node.IsDir)
-				c.selectRow(target, ordered)
+				c.relistAndSelect(displayName(baseOf(dst), val.node.IsDir))
 			} else {
+				c.updateList()
 				c.info(c.writeHeader("Copied"), fmt.Sprintf("%s → %s", src, dst))
 			}
-		}})
+		}
+		c.guarded(g)
 	})
 	form.AddButton("Cancel", func() {
 		c.view.Pages.RemovePage("modal")

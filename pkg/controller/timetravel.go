@@ -90,15 +90,25 @@ func (c *Controller) goToRevision() *tcell.EventKey {
 func (c *Controller) applyRevision(rev int64) {
 	previous := c.rev
 	c.rev = rev
-	if rev > 0 {
-		if _, err := c.paneLs(c.currentDir); err != nil {
-			c.rev = previous
+	if rev == 0 {
+		c.relistAndSelect("")
+	} else {
+		// One read both proves the revision is readable and is the listing
+		// shown: the probe used to be a separate full listing of the same
+		// directory, thrown away and fetched again (VPS round request audit).
+		prevNodes := c.currentNodes
+		if err := c.makeNodeMap(); err != nil {
+			c.rev, c.currentNodes = previous, prevNodes
 			c.error("Cannot read revision "+strconv.FormatInt(rev, 10), reviseCompactionError(err, rev), false)
 			return
 		}
+		c.lastGoodDir = c.currentDir
+		c.quietDetails = true
+		c.renderList()
+		c.quietDetails = false
+		c.syncWatches()
+		c.fillDetails(currentMapKeyOf(c.view.List))
 	}
-	c.updateList()
-	c.fillDetails(currentMapKeyOf(c.view.List))
 	if rev == 0 {
 		if previous > 0 {
 			c.info("Live", "Back to the current cluster state.")

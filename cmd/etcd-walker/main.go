@@ -256,7 +256,14 @@ func main() {
 
 	cfg, err := config.Load(*f.configPath)
 	if err != nil {
-		log.WithError(err).Warn("failed to load config, falling back to defaults")
+		// Fail closed. A config that exists but cannot be read or parsed may be
+		// the one that sets read_only or protected_prefixes; carrying on with
+		// the defaults ran the session read-write and unprotected, behind a
+		// warning the TUI immediately painted over. A missing file is not an
+		// error (Load returns nil, nil), so the no-config case is unaffected.
+		fmt.Fprintf(os.Stderr, "etcd-walker: cannot use config: %v\n", err)
+		fmt.Fprintln(os.Stderr, "Fix or remove the file, or point -config at another one.")
+		os.Exit(2)
 	}
 	opts, policy, sess := resolve(cfg, f)
 

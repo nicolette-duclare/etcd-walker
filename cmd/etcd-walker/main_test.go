@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/nexusriot/etcd-walker/pkg/config"
@@ -386,5 +391,70 @@ func TestResolveLive(t *testing.T) {
 	f.live = setBool(f.live, false)
 	if _, _, sess := resolve(&config.Config{Live: true}, f); sess.live {
 		t.Error("-live=false must override the config")
+	}
+}
+
+// runMainSubprocess re-executes this test binary as etcd-walker itself, so a
+// test can observe main()'s exit status and stderr without a real terminal.
+func runMainSubprocess(t *testing.T, args ...string) (int, string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestMainHelperProcess$", "--"}, args...)...)
+	cmd.Env = append(os.Environ(), "EW_MAIN_HELPER=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatalf("running helper: %v", err)
+	}
+	return code, stderr.String()
+}
+
+// TestMainHelperProcess is not a test: it is main() for runMainSubprocess.
+func TestMainHelperProcess(t *testing.T) {
+	if os.Getenv("EW_MAIN_HELPER") != "1" {
+		t.Skip("helper process only")
+	}
+	args := os.Args
+	for i, a := range args {
+		if a == "--" {
+			args = args[i+1:]
+			break
+		}
+	}
+	os.Args = append([]string{"etcd-walker"}, args...)
+	flag.CommandLine = flag.NewFlagSet("etcd-walker", flag.ExitOnError)
+	main()
+	os.Exit(0)
+}
+
+// Review finding: a config file that exists but does not parse was logged as
+// a warning and replaced by the defaults — so a typo in a config that set
+// read_only or protected_prefixes started a read-write, unprotected session,
+// and the warning vanished under the TUI. It must stop instead.
+func TestMalformedConfigFailsClosed(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	// read_only intended, but the trailing comma makes it invalid JSON.
+	if err := os.WriteFile(cfg, []byte(`{"read_only": true, "protected_prefixes": ["/registry"],}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Unroutable port: if main ever got past config loading it would try to
+	// connect; the assertion is that it exits before that.
+	code, stderr := runMainSubprocess(t, "-config", cfg, "-host", "127.0.0.1", "-port", "1")
+	if code == 0 {
+		t.Fatalf("malformed config was ignored (exit 0); stderr:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "cannot use config") || !strings.Contains(stderr, "config.json") {
+		t.Errorf("stderr does not explain the config failure:\n%s", stderr)
+	}
+}
+
+// A config path that is a directory is equally unusable.
+func TestConfigDirectoryFailsClosed(t *testing.T) {
+	code, stderr := runMainSubprocess(t, "-config", t.TempDir())
+	if code == 0 || !strings.Contains(stderr, "is a directory") {
+		t.Errorf("exit %d, stderr:\n%s", code, stderr)
 	}
 }

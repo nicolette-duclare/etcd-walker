@@ -483,16 +483,41 @@ func TestConflictDiffAdvancesOverwriteRevision(t *testing.T) {
 	}
 }
 
-func TestConflictRecreateDeletedKeyIsUnconditional(t *testing.T) {
+// Recreating a deleted key is a create-only write (permanent: no lease).
+func TestConflictRecreateDeletedKeyIsCreateOnly(t *testing.T) {
 	f := casFake()
 	c := newTestController(f)
 	c.updateList()
 	val := c.currentNodes["k|file"]
+	delete(f.gets, "/k") // gone on the server
 	c.conflictChoice(val, &model.Node{Name: "/k", ModRev: 20, LeaseID: 9, TTL: 3}, "mine",
 		&model.ConflictError{Key: "/k", Expected: 20, Deleted: true}, "recreate")
-	got := f.setKeepCalls[0]
-	if got.rev != 0 || got.leaseID != 0 || got.ttl != 0 {
-		t.Errorf("recreate = %+v, want an unconditional permanent write", got)
+	if f.createCalls != 1 || len(f.setKeepCalls) != 0 {
+		t.Fatalf("recreate: %d creates, %d plain writes; want one create", f.createCalls, len(f.setKeepCalls))
+	}
+	if len(f.calls) == 0 || f.calls[len(f.calls)-1] != "set /k mine" {
+		t.Errorf("calls = %v", f.calls)
+	}
+}
+
+// Optimization-round corner case: someone recreated the key while the
+// conflict dialog was open. Recreate must not overwrite it unseen — it goes
+// back to the conflict dialog against the new revision.
+func TestConflictRecreateRacingAnotherRecreateIsAConflict(t *testing.T) {
+	f := casFake()
+	c := newTestController(f)
+	c.updateList()
+	val := c.currentNodes["k|file"]
+	f.gets["/k"] = &model.Node{Name: "/k", Value: "theirs", ModRev: 44}
+	c.conflictChoice(val, &model.Node{Name: "/k", ModRev: 20}, "mine",
+		&model.ConflictError{Key: "/k", Expected: 20, Deleted: true}, "recreate")
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, "set /k") {
+			t.Fatalf("recreate overwrote a key someone else recreated: %v", f.calls)
+		}
+	}
+	if !modalSays(c, "rev 20 → 44") {
+		t.Errorf("not back at the conflict dialog for rev 44")
 	}
 }
 

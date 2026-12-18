@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ type recordedSet struct {
 }
 
 type fakeKeysAPI struct {
+	mu         sync.Mutex // bulk writes run concurrently (v2Parallel)
 	gets       map[string]*clientv2.Response
 	sets       []recordedSet
 	deletes    []string
@@ -25,6 +27,8 @@ type fakeKeysAPI struct {
 }
 
 func (f *fakeKeysAPI) Get(_ context.Context, key string, _ *clientv2.GetOptions) (*clientv2.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if r, ok := f.gets[key]; ok {
 		return r, nil
 	}
@@ -32,6 +36,8 @@ func (f *fakeKeysAPI) Get(_ context.Context, key string, _ *clientv2.GetOptions)
 }
 
 func (f *fakeKeysAPI) Set(_ context.Context, key, value string, opts *clientv2.SetOptions) (*clientv2.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.sets = append(f.sets, recordedSet{key: key, value: value, opts: opts})
 	return &clientv2.Response{}, nil
 }
@@ -315,7 +321,7 @@ func TestV2SetTTLAppliesAndClears(t *testing.T) {
 	api := &fakeKeysAPI{gets: map[string]*clientv2.Response{}}
 	b := &v2Backend{api: api, timeout: time.Second}
 
-	if err := b.setTTL("/k", "v", 90); err != nil {
+	if err := b.setTTL("/k", "v", 90, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if got := api.sets[0].opts.TTL; got != 90*time.Second {
@@ -323,7 +329,7 @@ func TestV2SetTTLAppliesAndClears(t *testing.T) {
 	}
 
 	// Zero must clear the expiry, not leave the old one running.
-	if err := b.setTTL("/k", "v", 0); err != nil {
+	if err := b.setTTL("/k", "v", 0, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if got := api.sets[1].opts.TTL; got != 0 {

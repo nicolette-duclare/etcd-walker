@@ -34,6 +34,21 @@ func (e *ConflictError) Error() string {
 	return fmt.Sprintf("%s changed on the server after revision %d", e.Key, e.Expected)
 }
 
+// ExistsError is what Create returns when the path is already taken, by a key
+// or by a directory (anything below path/). Nothing was written.
+type ExistsError struct{ Path string }
+
+func (e *ExistsError) Error() string { return fmt.Sprintf("%q already exists", e.Path) }
+
+// AsExists unwraps err into an *ExistsError, if it is one.
+func AsExists(err error) (*ExistsError, bool) {
+	var ee *ExistsError
+	if errors.As(err, &ee) {
+		return ee, true
+	}
+	return nil, false
+}
+
 // AsConflict unwraps err into a *ConflictError, if it is one.
 func AsConflict(err error) (*ConflictError, bool) {
 	var ce *ConflictError

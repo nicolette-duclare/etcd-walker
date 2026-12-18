@@ -202,6 +202,16 @@ endif
 test-integration-compose:
 	test/e2e/integration.sh $(IT)
 
+.PHONY: integration-bins
+# Prebuilds the integration test binaries (one per package, static) into
+# build/itest, so test/e2e/integration.sh can run them with EW_TEST_BINS on a
+# host that has docker but no Go toolchain.
+integration-bins:
+	mkdir -p build/itest
+	for p in model controller; do \
+	  CGO_ENABLED=0 $(GO) test -c -tags=integration -o build/itest/$$p.test ./pkg/$$p || exit 1; \
+	done
+
 .PHONY: e2e-bin
 # Builds the binary the tmux-driven end-to-end suite runs (test/e2e/e2e.py).
 # See that file for how to bring up the test clusters and run it.

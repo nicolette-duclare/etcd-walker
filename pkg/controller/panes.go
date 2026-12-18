@@ -158,10 +158,20 @@ func (c *Controller) crossTransfer(move bool) *tcell.EventKey {
 	if move {
 		paths = []string{src, dst}
 	}
-	c.guarded(guard{action: action, paths: paths, do: func() {
-		if nd, gerr := c.model.GetAt(dst, 0); gerr == nil && nd != nil {
-			c.error("Target exists", fmt.Errorf("%q already exists in the other pane", dst), false)
-			return
+	g := guard{action: action, paths: paths}
+	if val.node.IsDir {
+		// A directory transfer rewrites whole subtrees, so a protected prefix
+		// beneath either side gates it as well.
+		g = guard{action: action, trees: paths}
+	}
+	g.do = func() {
+		// Key transfers check the target on the server, in the write itself;
+		// directory transfers span several requests, so they read first.
+		if val.node.IsDir {
+			if nd, gerr := c.model.GetAt(dst, 0); gerr == nil && nd != nil {
+				c.error("Target exists", fmt.Errorf("%q already exists in the other pane", dst), false)
+				return
+			}
 		}
 		var err error
 		switch {
@@ -174,6 +184,10 @@ func (c *Controller) crossTransfer(move bool) *tcell.EventKey {
 		default:
 			err = c.model.CopyKey(src, dst)
 		}
+		if _, taken := model.AsExists(err); taken {
+			c.error("Target exists", fmt.Errorf("%q already exists in the other pane", dst), false)
+			return
+		}
 		if err != nil {
 			c.error("Failed to "+action, err, false)
 			return
@@ -184,10 +198,17 @@ func (c *Controller) crossTransfer(move bool) *tcell.EventKey {
 		if move {
 			c.removeWritten(val.node)
 		}
-		c.updateList()
+		// A copy leaves this pane's listing as it was — unless it adds a row
+		// here: the target lies below this directory, in a subdirectory this
+		// pane does not show yet (on v3 an empty directory has no row). Only
+		// then, or after a move, is it listed again.
+		if move || c.addsRowHere(dst) {
+			c.updateList()
+		}
 		c.withOtherPane(func() { c.updateList() })
 		c.info(c.writeHeader(verb), fmt.Sprintf("%s → %s", src, dst))
-	}})
+	}
+	c.guarded(g)
 	return nil
 }
 
@@ -203,4 +224,27 @@ func (c *Controller) focusedNode() (*Node, bool) {
 		return nil, false
 	}
 	return val, true
+}
+
+// addsRowHere reports whether writing path changes this pane's listing: path
+// is below the pane's directory and the row that would lead to it is not
+// already shown.
+func (c *Controller) addsRowHere(path string) bool {
+	if !isUnder(path, c.currentDir) {
+		return false
+	}
+	rel := strings.TrimPrefix(normAbs(path), normAbs(c.currentDir))
+	rel = strings.TrimPrefix(rel, "/")
+	first, rest, nested := strings.Cut(rel, "/")
+	_, shown := c.currentNodes[makeMapKey(first, nested && rest != "")]
+	return !shown
+}
+
+// isUnder reports whether path lies strictly inside the directory dir.
+func isUnder(path, dir string) bool {
+	d := normAbs(dir)
+	if d == "/" {
+		return normAbs(path) != "/"
+	}
+	return strings.HasPrefix(normAbs(path), d+"/")
 }

@@ -7,7 +7,8 @@
 
 # Build & packaging output dirs (Makefile): dist/ holds the release — every
 # binary, the packages and SHA256SUMS; build/ holds the debs/rpms/pkgs and
-# their staging trees (also build-deb.sh's output).
+# their staging trees (also build-deb.sh's output), and build/itest the
+# integration test binaries `make integration-bins` prebuilds.
 /dist/
 /build/
 
